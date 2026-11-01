@@ -178,18 +178,6 @@ impl Pass for ComputeWavefrontShadePass {
             .init(render_context, &mut self.binding_data, None);
     }
 
-    fn reset(&mut self, render_context: &RenderContext) {
-        let mut accumulator = self.indirect_accumulator.write().unwrap();
-        if accumulator.is_empty() {
-            return;
-        }
-        // Shade appends into this buffer through read-modify-write. Clear the
-        // CPU mirror and upload it before any bounce can contribute this frame;
-        // otherwise prior-frame indirect radiance is accumulated repeatedly.
-        accumulator.fill(AccumulationRecord::default());
-        render_context.update_buffer(&mut *accumulator);
-    }
-
     fn resize(&mut self, dimensions: inox_render::FrameDimensions) {
         self.set_dimensions(dimensions.render_dimensions());
     }

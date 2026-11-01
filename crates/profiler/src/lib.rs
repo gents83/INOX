@@ -16,6 +16,9 @@ pub use self::gpu_profiler::*;
 
 pub mod macros;
 
+#[cfg(test)]
+mod tests;
+
 //Using Chrome browser for profiling
 //https://www.chromium.org/developers/how-tos/trace-event-profiling-tool
 //go to chrome://tracing and click on "Load"

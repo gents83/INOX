@@ -4,7 +4,7 @@ use inox_core::ContextRc;
 use inox_render::{
     BindingData, BindingFlags, BindingInfo, CommandBuffer, ComputePass, ComputePassData,
     ConstantDataRw, GPUVector, Pass, RenderContext, RenderContextRc, ShaderStage, TextureView,
-    DENOISER_BILATERAL, DENOISER_TEMPORAL_VARIANCE,
+    DENOISER_BILATERAL,
 };
 use inox_resources::{DataTypeResource, Resource};
 use inox_uid::generate_random_uid;
@@ -49,12 +49,12 @@ impl Pass for ComputeWavefrontDenoisePass {
     }
 
     fn is_active(&self, _render_context: &RenderContext) -> bool {
-        let mode = self.constant_data.read().unwrap().denoiser_mode();
-        matches!(
-            (self.kind, mode),
-            (DenoiserKind::Temporal, DENOISER_TEMPORAL_VARIANCE)
-                | (DenoiserKind::Bilateral, DENOISER_BILATERAL)
-        )
+        match self.kind {
+            DenoiserKind::Temporal => true,
+            DenoiserKind::Bilateral => {
+                self.constant_data.read().unwrap().denoiser_mode() == DENOISER_BILATERAL
+            }
+        }
     }
 
     fn create(context: &ContextRc, render_context: &RenderContextRc) -> Self {
@@ -87,19 +87,21 @@ impl Pass for ComputeWavefrontDenoisePass {
                 ..Default::default()
             },
         );
-        if matches!(self.kind, DenoiserKind::Temporal) {
-            self.binding_data.add_buffer(
-                &mut *self.history_accumulator.write().unwrap(),
-                Some("Denoiser History and Moments"),
-                BindingInfo {
-                    group_index: 0,
-                    binding_index: 2,
-                    stage: ShaderStage::Compute,
-                    flags: BindingFlags::Storage | BindingFlags::ReadWrite,
-                    ..Default::default()
-                },
-            );
-        }
+        let history_access = match self.kind {
+            DenoiserKind::Temporal => BindingFlags::ReadWrite,
+            DenoiserKind::Bilateral => BindingFlags::Read,
+        };
+        self.binding_data.add_buffer(
+            &mut *self.history_accumulator.write().unwrap(),
+            Some("Denoiser History and Moments"),
+            BindingInfo {
+                group_index: 0,
+                binding_index: 2,
+                stage: ShaderStage::Compute,
+                flags: BindingFlags::Storage | history_access,
+                ..Default::default()
+            },
+        );
         self.compute_pass
             .get_mut()
             .init(render_context, &mut self.binding_data, None);
@@ -115,9 +117,8 @@ impl Pass for ComputeWavefrontDenoisePass {
         _surface_view: &TextureView,
         command_buffer: &mut CommandBuffer,
     ) {
-        // The final accumulator is full resolution, matching composite and
-        // upscale. Render scale affects reconstruction quality, not dispatch
-        // dimensions or storage strides.
+        // The final accumulator stays at the fixed render/source extent; only
+        // the reconstruction pass converts it to the output surface extent.
         let (width, height) = self.dimensions;
         self.compute_pass.get().dispatch(
             render_context,

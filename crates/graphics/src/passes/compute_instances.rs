@@ -55,6 +55,7 @@ pub struct ComputeInstancesPass {
     active_instances: GPUVector<GPUInstance>,
     meshlets_count: GPUVector<u32>,
     transform_map: HashMap<MeshId, Vec<TransformMapData>>,
+    instance_layout_changed: bool,
     is_dirty: bool,
 }
 unsafe impl Send for ComputeInstancesPass {}
@@ -96,6 +97,7 @@ impl Pass for ComputeInstancesPass {
             shared_data: context.shared_data().clone(),
             transforms: render_context.global_buffers().vector::<GPUTransform>(),
             transform_map: HashMap::new(),
+            instance_layout_changed: false,
             is_dirty: true,
             meshes: render_context.global_buffers().buffer::<GPUMesh>(),
             meshlets: render_context.global_buffers().buffer::<GPUMeshlet>(),
@@ -246,97 +248,129 @@ impl ComputeInstancesPass {
             return;
         }
         self.is_dirty = false;
-        let mut transforms = self.transforms.write().unwrap();
-        let mut commands = self.commands.write().unwrap();
-        let mut commands_data = self.commands_data.write().unwrap();
-        let mut instances = self.instances.write().unwrap();
-        let mut active_instances = self.active_instances.write().unwrap();
+        let invalidate_history = self.instance_layout_changed;
+        self.instance_layout_changed = false;
+        {
+            let mut transforms = self.transforms.write().unwrap();
+            let mut commands = self.commands.write().unwrap();
+            let mut commands_data = self.commands_data.write().unwrap();
+            let mut instances = self.instances.write().unwrap();
+            let mut active_instances = self.active_instances.write().unwrap();
 
-        commands_data.clear();
-        transforms.clear();
-        instances.clear();
-        active_instances.clear();
-        commands.clear();
+            commands_data.clear();
+            transforms.clear();
+            instances.clear();
+            active_instances.clear();
+            commands.clear();
 
-        let meshes = self.meshes.read().unwrap();
-        self.transform_map.iter().for_each(|(mesh_id, data)| {
-            if let Some((mesh, _mesh_index)) = meshes.get_first_with_index(mesh_id) {
-                let base_instance = transforms.len() as u32;
-                let meshlets = self.meshlets.read().unwrap();
-                if let Some(meshlets) = meshlets.get(mesh_id) {
-                    let current_len = instances.len();
-                    instances.reserve(current_len + meshlets.len() * data.len());
-                    let current_len = commands_data.len();
-                    commands_data.resize(current_len + meshlets.len(), CommandsData(-1));
-                    commands.resize(current_len + meshlets.len(), DrawIndexedCommand::default());
-                    data.iter().enumerate().for_each(|(j, mesh_instance)| {
-                        transforms.push(mesh_instance.transform);
-                        meshlets.iter().enumerate().for_each(|(i, meshlet)| {
-                            instances.push(GPUInstance {
-                                transform_id: base_instance + j as u32,
-                                mesh_id: meshlet.mesh_index,
-                                meshlet_id: mesh.meshlets_offset + i as u32,
-                                command_id: -1,
+            let meshes = self.meshes.read().unwrap();
+            self.transform_map.iter().for_each(|(mesh_id, data)| {
+                if let Some((mesh, _mesh_index)) = meshes.get_first_with_index(mesh_id) {
+                    let base_instance = transforms.len() as u32;
+                    let meshlets = self.meshlets.read().unwrap();
+                    if let Some(meshlets) = meshlets.get(mesh_id) {
+                        let current_len = instances.len();
+                        instances.reserve(current_len + meshlets.len() * data.len());
+                        let current_len = commands_data.len();
+                        commands_data.resize(current_len + meshlets.len(), CommandsData(-1));
+                        commands
+                            .resize(current_len + meshlets.len(), DrawIndexedCommand::default());
+                        data.iter().enumerate().for_each(|(j, mesh_instance)| {
+                            transforms.push(mesh_instance.transform);
+                            meshlets.iter().enumerate().for_each(|(i, meshlet)| {
+                                instances.push(GPUInstance {
+                                    transform_id: base_instance + j as u32,
+                                    mesh_id: meshlet.mesh_index,
+                                    meshlet_id: mesh.meshlets_offset + i as u32,
+                                    command_id: -1,
+                                });
                             });
                         });
-                    });
+                    }
                 }
-            }
-        });
+            });
 
-        if instances.is_empty() {
-            return;
+            active_instances.clone_from(&instances);
+            transforms.mark_as_dirty(render_context);
+            commands_data.mark_as_dirty(render_context);
+            instances.mark_as_dirty(render_context);
+            active_instances.mark_as_dirty(render_context);
+            commands.mark_as_dirty(render_context);
         }
-        active_instances.clone_from(&instances);
-        transforms.mark_as_dirty(render_context);
-        commands_data.mark_as_dirty(render_context);
-        instances.mark_as_dirty(render_context);
-        active_instances.mark_as_dirty(render_context);
-        commands.mark_as_dirty(render_context);
+
+        if invalidate_history {
+            render_context
+                .global_buffers()
+                .constant_data
+                .write()
+                .unwrap()
+                .invalidate_history(render_context);
+        }
+        render_context
+            .global_buffers()
+            .recreate_tlas(render_context);
     }
 
     fn process_object(&mut self, id: &ObjectId) {
         if let Some(object) = self.shared_data.get_resource::<Object>(id) {
-            object
-                .get()
-                .components_of_type::<Mesh>()
-                .iter()
-                .for_each(|mesh| {
-                    let instances = self.transform_map.entry(*mesh.id()).or_default();
-                    let matrix = object.get().transform();
-                    let position = matrix.translation();
-                    let scale = matrix.scale();
-                    let bb_min = *mesh.get().min();
-                    let bb_max = *mesh.get().max();
-
-                    let result = instances.iter_mut().find(|e| e.id == *object.id());
-                    if let Some(data) = result {
-                        data.transform.orientation = matrix.orientation().into();
-                        data.transform.position_scale_x =
-                            Vector4::new(position.x, position.y, position.z, scale.x).into();
-                        data.transform.bb_min_scale_y =
-                            Vector4::new(bb_min.x, bb_min.y, bb_min.z, scale.y).into();
-                        data.transform.bb_max_scale_z =
-                            Vector4::new(bb_max.x, bb_max.y, bb_max.z, scale.z).into();
-                    } else {
-                        let transform = GPUTransform {
-                            orientation: matrix.orientation().into(),
-                            position_scale_x: Vector4::new(
-                                position.x, position.y, position.z, scale.x,
-                            )
-                            .into(),
-                            bb_min_scale_y: Vector4::new(bb_min.x, bb_min.y, bb_min.z, scale.y)
-                                .into(),
-                            bb_max_scale_z: Vector4::new(bb_max.x, bb_max.y, bb_max.z, scale.z)
-                                .into(),
-                        };
-                        instances.push(TransformMapData {
-                            transform,
-                            id: *object.id(),
-                        });
+            let meshes = object.get().components_of_type::<Mesh>();
+            let mut current_mesh_counts = HashMap::<MeshId, usize>::new();
+            for mesh in &meshes {
+                *current_mesh_counts.entry(*mesh.id()).or_default() += 1;
+            }
+            let mut mapped_mesh_counts = HashMap::<MeshId, usize>::new();
+            for (mesh_id, instances) in &self.transform_map {
+                let instance_count = instances
+                    .iter()
+                    .filter(|instance| instance.id == *id)
+                    .count();
+                if instance_count > 0 {
+                    mapped_mesh_counts.insert(*mesh_id, instance_count);
+                }
+            }
+            if current_mesh_counts != mapped_mesh_counts {
+                self.instance_layout_changed = true;
+                self.is_dirty = true;
+                self.transform_map.retain(|mesh_id, instances| {
+                    if !current_mesh_counts.contains_key(mesh_id) {
+                        instances.retain(|instance| instance.id != *id);
                     }
-                    self.is_dirty = true;
+                    !instances.is_empty()
                 });
+            }
+
+            meshes.iter().for_each(|mesh| {
+                let instances = self.transform_map.entry(*mesh.id()).or_default();
+                let matrix = object.get().transform();
+                let position = matrix.translation();
+                let scale = matrix.scale();
+                let bb_min = *mesh.get().min();
+                let bb_max = *mesh.get().max();
+
+                let result = instances.iter_mut().find(|e| e.id == *object.id());
+                if let Some(data) = result {
+                    data.transform.orientation = matrix.orientation().into();
+                    data.transform.position_scale_x =
+                        Vector4::new(position.x, position.y, position.z, scale.x).into();
+                    data.transform.bb_min_scale_y =
+                        Vector4::new(bb_min.x, bb_min.y, bb_min.z, scale.y).into();
+                    data.transform.bb_max_scale_z =
+                        Vector4::new(bb_max.x, bb_max.y, bb_max.z, scale.z).into();
+                } else {
+                    let transform = GPUTransform {
+                        orientation: matrix.orientation().into(),
+                        position_scale_x: Vector4::new(position.x, position.y, position.z, scale.x)
+                            .into(),
+                        bb_min_scale_y: Vector4::new(bb_min.x, bb_min.y, bb_min.z, scale.y).into(),
+                        bb_max_scale_z: Vector4::new(bb_max.x, bb_max.y, bb_max.z, scale.z).into(),
+                    };
+                    instances.push(TransformMapData {
+                        transform,
+                        id: *object.id(),
+                    });
+                }
+                self.is_dirty = true;
+            });
         }
     }
 
@@ -369,6 +403,7 @@ impl ComputeInstancesPass {
                             )
                             .into();
                         });
+                        self.instance_layout_changed = true;
                         self.is_dirty = true;
                     }
                 }
@@ -393,6 +428,7 @@ impl ComputeInstancesPass {
                                 )
                                 .into();
                             });
+                            self.instance_layout_changed = true;
                             self.is_dirty = true;
                         }
                     }
@@ -404,6 +440,7 @@ impl ComputeInstancesPass {
                 self.transform_map.iter_mut().for_each(|(_, instances)| {
                     instances.retain(|instance| {
                         if instance.id == id {
+                            self.instance_layout_changed = true;
                             self.is_dirty = true;
                             false
                         } else {

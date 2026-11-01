@@ -43,6 +43,9 @@ pub trait System: Downcast + Send + Sync + Any + SystemUID {
     }
     fn read_config(&mut self, plugin_name: &str);
     fn should_run_when_not_focused(&self) -> bool;
+    fn requires_main_thread(&self) -> bool {
+        false
+    }
     fn init(&mut self);
     fn run(&mut self) -> bool;
     fn uninit(&mut self);

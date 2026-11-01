@@ -5,8 +5,10 @@ use inox_platform::{PlatformType, PLATFORM_TYPE_PC};
 /// The renderer intentionally stays below these values even when a desktop
 /// adapter exposes larger limits, so the same pipelines can run on WebGPU and
 /// mobile adapters.
-pub const PORTABLE_MAX_BINDINGS_PER_SHADER_STAGE: u32 = 8;
+/// Scalar PC atlas bindings need one sampler plus eight texture bindings.
+pub const PORTABLE_MAX_BINDINGS_PER_SHADER_STAGE: u32 = 9;
 pub const PORTABLE_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE: u32 = 8;
+pub const MIN_WAVEFRONT_STORAGE_BUFFERS_PER_SHADER_STAGE: u32 = 4;
 
 /// Byte limits used to size one storage-backed queue. Zero means that the
 /// backend did not provide a usable limit and selects the bounded fallback.
@@ -48,8 +50,10 @@ pub struct RenderCapabilities {
     /// wavefront queue fallback. Integrated, CPU, and unknown adapters remain
     /// on the conservative portable budget.
     pub discrete_adapter: bool,
-    /// Whether the full wavefront binding layout fits this adapter's limits.
-    /// Downlevel WebGL2 adapters may use a reduced fallback renderer.
+    /// Selected per-stage storage budget: four, six, or eight buffers.
+    /// `None` means the adapter is below the verified minimum.
+    pub wavefront_storage_budget: Option<u32>,
+    /// Whether the full eight-buffer wavefront layout fits this adapter's limits.
     pub wavefront_layout_supported: bool,
     pub wireframe: bool,
     pub primitive_index: bool,
@@ -58,6 +62,23 @@ pub struct RenderCapabilities {
     pub texture_binding_arrays: bool,
     pub buffer_binding_arrays: bool,
     pub multi_draw_indirect_count: bool,
+}
+
+pub const fn select_wavefront_storage_budget(adapter_limit: u32) -> Option<u32> {
+    let portable_limit = if adapter_limit < PORTABLE_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE {
+        adapter_limit
+    } else {
+        PORTABLE_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE
+    };
+    if portable_limit < MIN_WAVEFRONT_STORAGE_BUFFERS_PER_SHADER_STAGE {
+        None
+    } else if portable_limit >= PORTABLE_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE {
+        Some(PORTABLE_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE)
+    } else if portable_limit >= 6 {
+        Some(6)
+    } else {
+        Some(MIN_WAVEFRONT_STORAGE_BUFFERS_PER_SHADER_STAGE)
+    }
 }
 
 impl RenderCapabilities {
@@ -78,6 +99,9 @@ impl RenderCapabilities {
             max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
             max_buffer_size: limits.max_buffer_size,
             discrete_adapter,
+            wavefront_storage_budget: select_wavefront_storage_budget(
+                limits.max_storage_buffers_per_shader_stage,
+            ),
             wavefront_layout_supported: limits.max_storage_buffers_per_shader_stage
                 >= PORTABLE_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE
                 && limits.max_bindings_per_bind_group >= PORTABLE_MAX_BINDINGS_PER_SHADER_STAGE,
@@ -162,10 +186,18 @@ pub fn negotiate_gpu_requirements_with_class(
     }
     let enabled_features = baseline | optional_features;
     let required_limits = platform_limits_from_adapter_limits(platform_limits(), adapter_limits);
-    // Storage-buffer count is a layout capability, not a device baseline
-    // requirement. WebGL2/downlevel adapters commonly expose fewer than the
-    // full wavefront layout; retain their negotiated limit and let callers
-    // select the fallback path via `wavefront_layout_supported`.
+    // Storage-buffer count is a path capability, not a device baseline
+    // requirement. Retain the negotiated limit for reduced-storage profiles,
+    // but fail before renderer construction below the verified four-buffer floor.
+    if adapter_limits.max_storage_buffers_per_shader_stage
+        < MIN_WAVEFRONT_STORAGE_BUFFERS_PER_SHADER_STAGE
+    {
+        return Err(GpuRequirementsError::InsufficientLimit {
+            name: "max_storage_buffers_per_shader_stage",
+            required: MIN_WAVEFRONT_STORAGE_BUFFERS_PER_SHADER_STAGE,
+            available: adapter_limits.max_storage_buffers_per_shader_stage,
+        });
+    }
     if required_limits.max_bindings_per_bind_group < PORTABLE_MAX_BINDINGS_PER_SHADER_STAGE {
         return Err(GpuRequirementsError::InsufficientLimit {
             name: "max_bindings_per_bind_group",
@@ -244,7 +276,7 @@ pub fn platform_limits_from_adapter_limits(
 pub fn shader_preprocessor_defs<const PLATFORM_TYPE: PlatformType>() -> Vec<String> {
     if PLATFORM_TYPE == PLATFORM_TYPE_PC {
         vec![
-            "FEATURES_TEXTURE_BINDING_ARRAY".to_string(),
+            "NO_FEATURES_TEXTURE_BINDING_ARRAY".to_string(),
             "FEATURES_MULTISAMPLING".to_string(),
             "NO_FEATURES_PRIMITIVE_INDEX".to_string(),
             "FEATURES_MULTI_DRAW_INDIRECT_COUNT".to_string(),

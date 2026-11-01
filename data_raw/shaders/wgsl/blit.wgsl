@@ -10,6 +10,9 @@ struct FragmentOutput {
 @group(0) @binding(0)
 var source_texture: texture_2d<f32>;
 
+@group(0) @binding(1)
+var<uniform> output_is_srgb: u32;
+
 #import "postfx_utils.inc"
 #import "color_utils.inc"
 
@@ -28,14 +31,15 @@ fn vs_main(@builtin(vertex_index) in_vertex_index: u32) -> VertexOutput {
 @fragment
 fn fs_main(v_in: VertexOutput) -> @location(0) vec4<f32> {
     let d = vec2<f32>(textureDimensions(source_texture));
-    let pixel_coords = vec2<f32>(f32(v_in.uv.x * d.x + 0.5), f32(v_in.uv.y * d.y + 0.5));
+    let pixel_coords = v_in.uv * d;
 
-    var out_color = vec4<f32>(0.); 
+    //out_color = textureLoad(source_texture, vec2<u32>(pixel_coords), 0);
+    let filtered_color = fxaa(source_texture, pixel_coords, d);
+    let mapped_color = tonemap_ACES_Hill(filtered_color);
+    var display_color = mapped_color;
+    if output_is_srgb == 0u {
+        display_color = linearTosRGB(mapped_color);
+    }
 
-    //out_color = textureLoad(source_texture, vec2<u32>(pixel_coords), 0); 
-    out_color = vec4<f32>(fxaa(source_texture, pixel_coords, d), 1.);
-    out_color = vec4<f32>(tonemap_ACES_Hill(out_color.rgb), 1.);
-    out_color = vec4<f32>(linearTosRGB(out_color.rgb), 1.); 
-
-    return out_color;
+    return vec4<f32>(display_color, 1.0);
 }

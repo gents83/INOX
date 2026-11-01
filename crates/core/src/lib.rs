@@ -12,3 +12,6 @@ pub mod context;
 pub mod plugins;
 pub mod schedule;
 pub mod systems;
+
+#[cfg(test)]
+mod tests;

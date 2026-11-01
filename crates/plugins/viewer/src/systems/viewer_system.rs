@@ -67,7 +67,7 @@ impl System for ViewerSystem {
 
     fn init(&mut self) {
         self.check_command_line_arguments();
-        let dimensions = self.render_context.frame_dimensions().surface;
+        let dimensions = self.render_context.frame_dimensions().render;
         self.update_camera_projections((dimensions.width, dimensions.height));
 
         self.listener
@@ -421,18 +421,9 @@ impl ViewerSystem {
         self.handle_keyboard_event();
         self.handle_mouse_event();
 
-        let mut resize_dimensions = None;
-        self.listener.process_messages(|event: &WindowEvent| {
-            if let WindowEvent::SizeChanged(width, height) = event {
-                resize_dimensions = Some((*width, *height));
-            }
-        });
-        if let Some(dimensions) = resize_dimensions {
-            self.update_camera_projections(dimensions);
-        } else {
-            let dimensions = self.render_context.frame_dimensions().surface;
-            self.update_camera_projections((dimensions.width, dimensions.height));
-        }
+        self.listener.process_messages(|_event: &WindowEvent| {});
+        let dimensions = self.render_context.frame_dimensions().render;
+        self.update_camera_projections((dimensions.width, dimensions.height));
 
         self.listener
             .process_messages(|event: &SerializableResourceEvent<Scene>| {

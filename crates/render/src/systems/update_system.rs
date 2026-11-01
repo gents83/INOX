@@ -2,7 +2,9 @@ use inox_core::{implement_unique_system_uid, ContextRc, System};
 
 use inox_math::{VecBase, Vector2};
 use inox_messenger::Listener;
-use inox_platform::{MouseEvent, MouseState, WindowEvent};
+#[cfg(not(target_arch = "wasm32"))]
+use inox_platform::{InputState, Key};
+use inox_platform::{KeyEvent, MouseEvent, MouseState, WindowEvent};
 use inox_resources::{
     DataTypeResource, DataTypeResourceEvent, ReloadEvent, Resource, ResourceEvent, ResourceTrait,
     SerializableResourceEvent, SharedData, SharedDataRc,
@@ -11,7 +13,7 @@ use inox_uid::generate_random_uid;
 
 use crate::{
     is_shader, CommandBuffer, ComputePipeline, FrameDimensions, Light, Material, Mesh,
-    RenderContextRc, RenderPipeline, RendererState, Texture, View,
+    RenderContext, RenderContextRc, RenderPipeline, RendererState, Texture, View,
 };
 
 pub const RENDERING_UPDATE: &str = "RENDERING_UPDATE";
@@ -44,17 +46,18 @@ impl UpdateSystem {
             listener,
             resolution_changed: false,
             mouse_coords: Vector2::default_zero(),
-            width: render_context.resolution().0,
-            height: render_context.resolution().1,
+            width: render_context.surface_resolution().0,
+            height: render_context.surface_resolution().1,
         }
     }
 
     fn handle_window_events(&mut self) {
         self.listener.process_messages(|e: &WindowEvent| {
             if let WindowEvent::SizeChanged(width, height) = e {
-                let dimensions = FrameDimensions::new(*width, *height, 1.0)
+                let dimensions = FrameDimensions::new(*width, *height)
                     .expect("clamped window dimensions must fit checked arithmetic");
-                let (width, height) = dimensions.render_dimensions();
+                let width = dimensions.surface.width;
+                let height = dimensions.surface.height;
                 if self.width != width || self.height != height {
                     self.width = width;
                     self.height = height;
@@ -64,10 +67,47 @@ impl UpdateSystem {
         });
     }
 
+    fn handle_profiler_key(render_context: &RenderContext, event: &KeyEvent) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if event.code != Key::F9 || event.state != InputState::JustPressed {
+                return;
+            }
+
+            let cpu_profiler = inox_profiler::GLOBAL_CPU_PROFILER.as_ref();
+            if cpu_profiler.is_started() {
+                cpu_profiler.stop();
+                inox_profiler::gpu_profiler::GLOBAL_GPU_PROFILER
+                    .write()
+                    .unwrap()
+                    .enable(false);
+                cpu_profiler.write_profile_file_to("render.inox_profile");
+            } else {
+                cpu_profiler.start();
+                if render_context.capabilities().timestamp_queries {
+                    let mut gpu_profiler = inox_profiler::gpu_profiler::GLOBAL_GPU_PROFILER
+                        .write()
+                        .unwrap();
+                    if !gpu_profiler.is_initialized() {
+                        gpu_profiler
+                            .init(&render_context.webgpu.device, &render_context.webgpu.queue);
+                    }
+                    gpu_profiler.enable(true);
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (render_context, event);
+    }
+
     fn handle_events(&mut self, command_buffer: &mut CommandBuffer) {
         inox_profiler::scoped_profile!("update_system::handle_events");
         //REMINDER: message processing order is important - RenderPass must be processed before Texture
+        let render_context = self.render_context.clone();
         self.listener
+            .process_messages(move |e: &KeyEvent| {
+                Self::handle_profiler_key(&render_context, e);
+            })
             .process_messages(|e: &MouseEvent| {
                 if e.state == MouseState::Move {
                     self.mouse_coords = [e.x as f32, e.y as f32].into();
@@ -251,6 +291,7 @@ impl System for UpdateSystem {
     fn init(&mut self) {
         self.listener
             .register::<WindowEvent>()
+            .register::<KeyEvent>()
             .register::<MouseEvent>()
             .register::<ReloadEvent>()
             .register::<DataTypeResourceEvent<Light>>()
@@ -279,8 +320,11 @@ impl System for UpdateSystem {
                 .set_surface_size(self.width, self.height);
             self.resolution_changed = false;
         }
-        if !self.render_context.obtain_surface_texture() {
-            return true;
+        {
+            inox_profiler::scoped_profile!("update_system::obtain_surface_texture");
+            if !self.render_context.obtain_surface_texture() {
+                return true;
+            }
         }
 
         self.render_context.change_state(RendererState::Preparing);
@@ -290,6 +334,7 @@ impl System for UpdateSystem {
         self.handle_events(&mut command_buffer);
 
         {
+            inox_profiler::scoped_profile!("update_system::update_constant_data");
             let screen_size = Vector2::new(self.width as _, self.height as _);
 
             self.render_context.global_buffers().update_constant_data(
@@ -304,7 +349,10 @@ impl System for UpdateSystem {
                 screen_size,
                 self.mouse_coords,
             );
+        }
 
+        {
+            inox_profiler::scoped_profile!("update_system::encode_render_passes");
             self.render_context.update_passes(command_buffer);
         }
 
@@ -315,6 +363,7 @@ impl System for UpdateSystem {
     fn uninit(&mut self) {
         self.listener
             .unregister::<WindowEvent>()
+            .unregister::<KeyEvent>()
             .unregister::<MouseEvent>()
             .unregister::<ReloadEvent>()
             .unregister::<DataTypeResourceEvent<Light>>()

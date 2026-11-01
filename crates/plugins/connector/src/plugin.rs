@@ -19,7 +19,9 @@ impl Plugin for ConnectorPlugin {
     fn prepare(&mut self, context: &ContextRc) {
         let system = Connector::new(context);
         self.updater_id = Connector::system_id();
-        context.add_system(inox_core::Phases::Update, system, None);
+        context
+            .add_system(inox_core::Phases::Update, system, None)
+            .expect("connector system registration should be valid");
     }
 
     fn unprepare(&mut self, context: &ContextRc) {

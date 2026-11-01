@@ -63,6 +63,31 @@ fn active_wavefront_pipeline_descriptors_fit_the_portable_storage_budget() {
 }
 
 #[test]
+fn sampling_and_secondary_nee_shaders_stay_within_the_eight_storage_buffer_ceiling() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data_raw/shaders/wgsl");
+    for (shader, expected_count) in [
+        ("compute_wavefront_primary.wgsl", 7),
+        ("compute_wavefront_next_bounce.wgsl", 8),
+        ("compute_wavefront_visibility.wgsl", 6),
+        ("compute_wavefront_nee_resolve.wgsl", 7),
+    ] {
+        let path = root.join(shader);
+        let source = fs::read_to_string(&path).expect("production shader must be readable");
+        let preprocessed =
+            ShaderCompiler::<{ PLATFORM_TYPE_WEB }>::preprocess_wgsl_source(&path, source)
+                .expect("production shader and includes must preprocess");
+        let bindings =
+            ShaderCompiler::<{ PLATFORM_TYPE_WEB }>::extract_storage_bindings(&preprocessed, &path)
+                .expect("include-expanded shader must satisfy the portable limit");
+        assert_eq!(
+            bindings.count(),
+            expected_count,
+            "storage budget for {shader}"
+        );
+    }
+}
+
+#[test]
 fn active_wavefront_pass_bindings_do_not_chain_buffer_writes() {
     const PASS_FILES: &[&str] = &[
         "compute_wavefront_ao_resolve.rs",
@@ -70,6 +95,7 @@ fn active_wavefront_pass_bindings_do_not_chain_buffer_writes() {
         "compute_wavefront_denoise.rs",
         "compute_wavefront_direct_candidates.rs",
         "compute_wavefront_dispatch.rs",
+        "compute_wavefront_nee_resolve.rs",
         "compute_wavefront_next_bounce.rs",
         "compute_wavefront_primary.rs",
         "compute_wavefront_shade.rs",
@@ -211,4 +237,47 @@ fn wavefront_shader_inventory_matches_pipeline_descriptors_bidirectionally() {
         .map(|descriptor| descriptor.pipeline)
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(pipelines.len(), WAVEFRONT_PRODUCTION_PIPELINES.len());
+}
+
+#[test]
+fn generated_nee_resolver_names_and_stage_bindings_are_unique() {
+    let stages = wavefront_bounce_stages();
+    let names = stages
+        .iter()
+        .map(|stage| stage.nee_resolve_name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(names.len(), stages.len());
+    for stage in &stages {
+        assert!(stage.nee_resolve_name.starts_with("ComputeWavefrontBounce"));
+        assert_eq!(
+            stage.bindings.source_hit_queue,
+            inox_graphics::WAVEFRONT_HIT_QUEUE_ID
+        );
+        assert_eq!(
+            stage.bindings.source_hit_header,
+            inox_graphics::WAVEFRONT_HIT_HEADER_ID
+        );
+        assert_eq!(
+            stage.bindings.dispatch_args,
+            inox_graphics::WAVEFRONT_HIT_DISPATCH_ARGS_ID
+        );
+    }
+
+    let pass = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/passes/compute_wavefront_nee_resolve.rs"),
+    )
+    .expect("per-bounce resolver pass source must exist");
+    for binding in [
+        "stage_bindings.source_ray_queue",
+        "stage_bindings.source_hit_queue",
+        "stage_bindings.source_hit_header",
+        "stage_bindings.dispatch_args",
+        "WAVEFRONT_SECONDARY_NEE_ID",
+        "WAVEFRONT_INDIRECT_ACCUMULATOR_ID",
+        "pub fn create_for_stage",
+        "dispatch_indirect(",
+    ] {
+        assert!(pass.contains(binding), "resolver must bind {binding}");
+    }
 }

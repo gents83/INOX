@@ -16,6 +16,35 @@ fn desktop_profile_uses_primitive_index_fallback_for_portable_adapters() {
     assert!(!defs.contains(&"FEATURES_PRIMITIVE_INDEX".to_string()));
 }
 
+#[test]
+fn pc_shader_profile_matches_scalar_runtime_bindings_for_all_eight_atlas_slots() {
+    let defs = pc_defs();
+    assert!(defs.contains(&"NO_FEATURES_TEXTURE_BINDING_ARRAY".to_string()));
+    assert!(!defs.contains(&"FEATURES_TEXTURE_BINDING_ARRAY".to_string()));
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../data_raw/shaders/wgsl/compute_wavefront_shade.wgsl");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let source = ShaderCompiler::<{ PLATFORM_TYPE_PC }>::preprocess_wgsl_source(&path, source)
+        .expect("PC shader preprocessing must match the runtime scalar layout");
+
+    assert!(!source.contains("binding_array<"));
+    for atlas in 1..=8 {
+        assert!(
+            source.contains(&format!(
+                "@binding({atlas})\nvar texture_{atlas}_: texture_2d_array<f32>;"
+            )),
+            "PC shade shader must declare scalar atlas binding {atlas}"
+        );
+    }
+    assert!(source.contains("textureSampleLevel(texture_8_,"));
+    let texture_utils = path.with_file_name("texture_utils.inc");
+    let texture_utils = std::fs::read_to_string(texture_utils).unwrap();
+    assert!(texture_utils.contains(
+        "case 7u: { v = textureSampleLevel(texture_8, default_sampler, tex_coords.xy, layer_index, 0.); }"
+    ));
+}
+
 fn web_defs() -> Vec<String> {
     inox_render::platform::shader_preprocessor_defs::<{ PLATFORM_TYPE_WEB }>()
 }
@@ -25,7 +54,7 @@ fn adds_binding_array_extension_before_shader_items() {
     let source = "const VALUE: u32 = 1u;\nvar textures: binding_array<texture_2d<f32>, 4>;\n";
     let result = ShaderCompiler::<{ PLATFORM_TYPE_PC }>::add_required_wgsl_extensions(
         source.to_string(),
-        &pc_defs(),
+        &["FEATURES_TEXTURE_BINDING_ARRAY".to_string()],
     );
 
     assert!(result.starts_with("enable wgpu_binding_array;\n"));
@@ -59,7 +88,7 @@ fn does_not_duplicate_existing_binding_array_extension() {
     let source = "enable wgpu_binding_array;\nvar textures: binding_array<texture_2d<f32>, 4>;\n";
     let result = ShaderCompiler::<{ PLATFORM_TYPE_PC }>::add_required_wgsl_extensions(
         source.to_string(),
-        &pc_defs(),
+        &["FEATURES_TEXTURE_BINDING_ARRAY".to_string()],
     );
 
     assert_eq!(result, source);
@@ -70,7 +99,7 @@ fn leaves_shader_without_binding_array_unchanged() {
     let source = "const VALUE: u32 = 1u;\n";
     let result = ShaderCompiler::<{ PLATFORM_TYPE_PC }>::add_required_wgsl_extensions(
         source.to_string(),
-        &pc_defs(),
+        &["FEATURES_TEXTURE_BINDING_ARRAY".to_string()],
     );
 
     assert_eq!(result, source);
@@ -117,11 +146,53 @@ fn wavefront_stages_validate_with_the_web_shader_profile() {
 }
 
 #[test]
+fn low_storage_path_keeps_scalar_environment_atlas_sampling() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../data_raw/shaders/wgsl/compute_wavefront_low_storage_path.wgsl");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let source = ShaderCompiler::<{ PLATFORM_TYPE_PC }>::preprocess_wgsl_source(&path, source)
+        .expect("PC low-storage shader preprocessing");
+
+    assert!(source.contains("environment_texture_index"));
+    assert!(source.contains("sample_texture"));
+    assert!(!source.contains("binding_array<"));
+    for atlas in 1..=8 {
+        assert!(source.contains(&format!("var texture_{atlas}_: texture_2d_array<f32>;")));
+    }
+}
+
+#[test]
+fn reduced_storage_path_shaders_fit_the_four_buffer_budget() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../data_raw/shaders/wgsl");
+    for shader in [
+        "compute_wavefront_low_storage_surface.wgsl",
+        "compute_wavefront_low_storage_path.wgsl",
+        "compute_wavefront_denoise_temporal.wgsl",
+        "compute_wavefront_denoise_bilateral.wgsl",
+        "compute_wavefront_upscale.wgsl",
+    ] {
+        let path = root.join(shader);
+        assert!(path.exists(), "missing reduced-storage shader {path:?}");
+        let source = std::fs::read_to_string(&path).unwrap();
+        let preprocessed =
+            ShaderCompiler::<{ PLATFORM_TYPE_WEB }>::preprocess_wgsl_source(&path, source).unwrap();
+        let report =
+            ShaderCompiler::<{ PLATFORM_TYPE_WEB }>::extract_storage_bindings(&preprocessed, &path)
+                .unwrap();
+        assert!(
+            report.count() <= 4,
+            "reduced-storage shader {shader} binds {} storage buffers",
+            report.count()
+        );
+    }
+}
+
+#[test]
 fn detects_binding_array_with_whitespace_before_the_angle_bracket() {
     let source = "var textures: binding_array <texture_2d<f32>, 4>;\n";
     let result = ShaderCompiler::<{ PLATFORM_TYPE_PC }>::add_required_wgsl_extensions(
         source.to_string(),
-        &pc_defs(),
+        &["FEATURES_TEXTURE_BINDING_ARRAY".to_string()],
     );
 
     assert!(result.starts_with("enable wgpu_binding_array;\n"));

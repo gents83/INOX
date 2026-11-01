@@ -7,6 +7,9 @@ use std::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
+
+#[cfg(not(target_arch = "wasm32"))]
 use futures::executor::block_on;
 
 use inox_core::ContextRc;
@@ -17,9 +20,9 @@ use inox_resources::{Resource, ResourceTrait, SharedDataRc};
 use crate::{
     platform::{negotiate_gpu_requirements_with_class, setup_env, RenderCapabilities},
     AsBinding, BindingDataBuffer, BindingDataBufferRc, BufferId, BufferRef, ComputePipeline,
-    FrameDimensions, GlobalBuffers, Material, Pass, RenderPass, RenderPipeline, Texture,
-    TextureFormat, TextureHandler, TextureHandlerRc, TextureId, TextureUsage, DEFAULT_HEIGHT,
-    DEFAULT_WIDTH,
+    FrameDimensions, FrameResizeError, GlobalBuffers, Material, Pass, RenderPass, RenderPipeline,
+    RenderTargetResolution, Texture, TextureFormat, TextureHandler, TextureHandlerRc, TextureId,
+    TextureUsage, DEFAULT_HEIGHT, DEFAULT_WIDTH,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -128,17 +131,148 @@ pub struct RenderContext {
     surface: RwLock<Option<SurfaceData>>,
     render_targets: RwLock<Vec<Resource<Texture>>>,
     mip_chain_targets: RwLock<HashSet<TextureId>>,
+    render_extent_targets: RwLock<HashSet<TextureId>>,
     frame_dimensions: RwLock<FrameDimensions>,
     binding_generation: AtomicU64,
     completed_frame_target: AtomicUsize,
     state: RwLock<RendererState>,
     passes: RwLock<Vec<(Box<dyn Pass>, bool)>>,
     post_submit_callbacks: RwLock<Vec<PostSubmitCallback>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    blit_output: RwLock<Option<(usize, usize, u32)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    surface_readback_pending: AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))]
+    surface_readback_ready: AtomicBool,
     capabilities: RenderCapabilities,
 }
 
 pub type RenderContextRc = Arc<RenderContext>;
 type PostSubmitCallback = Arc<dyn Fn(&RenderContext) + Send + Sync>;
+
+fn validate_frame_storage_requirements(
+    dimensions: FrameDimensions,
+    capabilities: &RenderCapabilities,
+) -> Result<(), FrameResizeError> {
+    let requirements = dimensions
+        .upscale_storage_requirements()
+        .map_err(FrameResizeError::InvalidDimensions)?;
+    for (resource, requested_bytes) in [
+        ("upscaled accumulator", requirements.output_bytes),
+        (
+            "upscale area-reduction scratch buffer",
+            requirements.area_scratch_bytes,
+        ),
+    ] {
+        if requested_bytes > capabilities.max_storage_buffer_binding_size
+            || requested_bytes > capabilities.max_buffer_size
+        {
+            return Err(FrameResizeError::StorageBufferLimitExceeded {
+                surface_width: dimensions.surface.width,
+                surface_height: dimensions.surface.height,
+                resource,
+                requested_bytes,
+                max_storage_buffer_binding_size: capabilities.max_storage_buffer_binding_size,
+                max_buffer_size: capabilities.max_buffer_size,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn select_present_mode(
+    supported_modes: &[wgpu::PresentMode],
+    vsync_requested: bool,
+) -> wgpu::PresentMode {
+    let preferred_modes = if vsync_requested {
+        [wgpu::PresentMode::AutoVsync, wgpu::PresentMode::Fifo]
+    } else {
+        [wgpu::PresentMode::Immediate, wgpu::PresentMode::AutoNoVsync]
+    };
+
+    preferred_modes
+        .into_iter()
+        .find(|mode| supported_modes.contains(mode))
+        .or_else(|| supported_modes.first().copied())
+        .unwrap_or(wgpu::PresentMode::Fifo)
+}
+
+pub(crate) fn surface_usage_for_readback(
+    supported_usages: wgpu::TextureUsages,
+    readback_requested: bool,
+) -> wgpu::TextureUsages {
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    if readback_requested && supported_usages.contains(wgpu::TextureUsages::COPY_SRC) {
+        usage |= wgpu::TextureUsages::COPY_SRC;
+    }
+    usage
+}
+
+pub(crate) fn surface_readback_due(
+    completed_target: Option<usize>,
+    frame_serial: u32,
+    sample_target_reached: bool,
+    blit_output: Option<(usize, usize, u32)>,
+) -> bool {
+    let Some(completed_target) = completed_target else {
+        return false;
+    };
+    sample_target_reached
+        && blit_output.is_some_and(|(blit_target, _source_index, blit_frame)| {
+            blit_target == completed_target && blit_frame == frame_serial
+        })
+}
+
+pub(crate) fn decode_surface_pixel(format: wgpu::TextureFormat, pixel: [u8; 4]) -> Option<[u8; 3]> {
+    match format {
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
+            Some([pixel[0], pixel[1], pixel[2]])
+        }
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+            Some([pixel[2], pixel[1], pixel[0]])
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trace_surface_acquisition(result: &str) {
+    static TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
+    let frame = TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
+    if frame < 3 {
+        eprintln!(
+            "INOX_TRACE_SURFACE_ACQUIRE attempt={} result={result}",
+            frame + 1
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trace_surface_presented(presented: bool) {
+    static TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
+    let frame = TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
+    if frame < 3 {
+        eprintln!(
+            "INOX_TRACE_SURFACE_PRESENT attempt={} result={}",
+            frame + 1,
+            if presented {
+                "presented"
+            } else {
+                "no_acquired_texture"
+            }
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct SurfaceReadbackStats {
+    width: u32,
+    height: u32,
+    mean_rgb: [f64; 3],
+    near_white_fraction: f64,
+    nonuniform: bool,
+}
 
 impl RenderContext {
     fn create_surface(instance: &wgpu::Instance, handle: Handle) -> wgpu::Surface<'static> {
@@ -166,6 +300,36 @@ impl RenderContext {
             usize::MAX => None,
             target => Some(target),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn record_blit_output(
+        &self,
+        completed_target: usize,
+        source_index: usize,
+        frame_serial: u32,
+    ) {
+        if self.surface_readback_pending.load(Ordering::Acquire) {
+            *self.blit_output.write().unwrap() =
+                Some((completed_target, source_index, frame_serial));
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    pub fn record_blit_output(
+        &self,
+        _completed_target: usize,
+        _source_index: usize,
+        _frame_serial: u32,
+    ) {
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn mark_surface_readback_ready(&self) {
+        self.surface_readback_ready.store(true, Ordering::Release);
     }
 
     pub fn change_state(&self, render_state: RendererState) -> &Self {
@@ -379,8 +543,49 @@ impl RenderContext {
         };
 
         inox_log::debug_log!("Using {:?}", adapter.get_info());
+        let default_dimensions = FrameDimensions::new(DEFAULT_WIDTH, DEFAULT_HEIGHT)
+            .map_err(|error| format!("default surface dimensions are invalid: {error:?}"))?;
+        validate_frame_storage_requirements(default_dimensions, &capabilities)
+            .map_err(|error| format!("default surface extent is unsupported: {error}"))?;
 
         let surface_capabilities = surface.as_ref().unwrap().get_capabilities(&adapter);
+        if !surface_capabilities
+            .usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            return Err("surface does not support render-attachment usage".to_string());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let surface_readback_requested =
+            inox_commands::CommandParser::from_command_line().has("native_cornell_smoke");
+        #[cfg(target_arch = "wasm32")]
+        let surface_readback_requested = false;
+        let surface_usage =
+            surface_usage_for_readback(surface_capabilities.usages, surface_readback_requested);
+        #[cfg(not(target_arch = "wasm32"))]
+        let surface_copy_src_enabled = surface_usage.contains(wgpu::TextureUsages::COPY_SRC);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            eprintln!(
+                "INOX_NATIVE_SURFACE_CAPABILITIES supported_usage={:?} requested_usage={:?} copy_src_supported={} readback_requested={}",
+                surface_capabilities.usages,
+                surface_usage,
+                surface_capabilities.usages.contains(wgpu::TextureUsages::COPY_SRC),
+                surface_readback_requested,
+            );
+            if surface_readback_requested && !surface_copy_src_enabled {
+                eprintln!(
+                    "INOX_NATIVE_SURFACE_READBACK_UNAVAILABLE reason=copy_src_unsupported supported_usage={:?}",
+                    surface_capabilities.usages,
+                );
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        inox_log::debug_log!(
+            "INOX_SURFACE_CAPABILITIES supported_usage={:?} requested_usage={:?}",
+            surface_capabilities.usages,
+            surface_usage,
+        );
         let format = surface_capabilities
             .formats
             .iter()
@@ -393,17 +598,14 @@ impl RenderContext {
             })
             .or_else(|| surface_capabilities.formats.first().copied())
             .ok_or_else(|| "surface exposes no supported formats".to_string())?;
-        let present_mode = if surface_capabilities
-            .present_modes
-            .contains(&wgpu::PresentMode::AutoNoVsync)
-        {
-            wgpu::PresentMode::AutoNoVsync
-        } else {
-            *surface_capabilities
-                .present_modes
-                .first()
-                .unwrap_or(&wgpu::PresentMode::Fifo)
-        };
+        let vsync_requested = inox_commands::CommandParser::from_command_line().has("vsync");
+        let present_mode =
+            select_present_mode(&surface_capabilities.present_modes, vsync_requested);
+        inox_log::debug_log!(
+            "INOX_PRESENT_MODE requested_vsync={} selected={:?}",
+            vsync_requested,
+            present_mode
+        );
         let alpha_mode = if surface_capabilities
             .alpha_modes
             .contains(&wgpu::CompositeAlphaMode::Auto)
@@ -419,7 +621,7 @@ impl RenderContext {
         inox_log::debug_log!("Format {:?}", format);
 
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: surface_usage,
             format,
             view_formats: vec![format],
             width: DEFAULT_WIDTH,
@@ -456,14 +658,23 @@ impl RenderContext {
             surface: RwLock::new(None),
             render_targets: RwLock::new(Vec::new()),
             mip_chain_targets: RwLock::new(HashSet::new()),
+            render_extent_targets: RwLock::new(HashSet::new()),
             frame_dimensions: RwLock::new(
-                FrameDimensions::new(DEFAULT_WIDTH, DEFAULT_HEIGHT, 1.0)
+                FrameDimensions::new(DEFAULT_WIDTH, DEFAULT_HEIGHT)
                     .expect("default frame dimensions are valid"),
             ),
             binding_generation: AtomicU64::new(0),
             completed_frame_target: AtomicUsize::new(usize::MAX),
             passes: RwLock::new(Vec::new()),
             post_submit_callbacks: RwLock::new(Vec::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            blit_output: RwLock::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            surface_readback_pending: AtomicBool::new(
+                surface_readback_requested && surface_copy_src_enabled,
+            ),
+            #[cfg(not(target_arch = "wasm32"))]
+            surface_readback_ready: AtomicBool::new(false),
             capabilities,
         })
     }
@@ -529,6 +740,11 @@ impl RenderContext {
             webgpu.adapter.features(),
             discrete_adapter,
         );
+        validate_frame_storage_requirements(
+            FrameDimensions::new(DEFAULT_WIDTH, DEFAULT_HEIGHT).ok()?,
+            &capabilities,
+        )
+        .ok()?;
         Some(Self {
             texture_handler: Arc::new(TextureHandler::create(&webgpu.device)),
             shared_data,
@@ -541,19 +757,36 @@ impl RenderContext {
             surface: RwLock::new(None),
             render_targets: RwLock::new(Vec::new()),
             mip_chain_targets: RwLock::new(HashSet::new()),
+            render_extent_targets: RwLock::new(HashSet::new()),
             frame_dimensions: RwLock::new(
-                FrameDimensions::new(DEFAULT_WIDTH, DEFAULT_HEIGHT, 1.0)
+                FrameDimensions::new(DEFAULT_WIDTH, DEFAULT_HEIGHT)
                     .expect("default frame dimensions are valid"),
             ),
             binding_generation: AtomicU64::new(0),
             completed_frame_target: AtomicUsize::new(usize::MAX),
             passes: RwLock::new(Vec::new()),
             post_submit_callbacks: RwLock::new(Vec::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            blit_output: RwLock::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            surface_readback_pending: AtomicBool::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            surface_readback_ready: AtomicBool::new(false),
             capabilities,
         })
     }
 
+    /// Legacy render-extent accessor. Prefer the explicitly named methods below.
     pub fn resolution(&self) -> (u32, u32) {
+        self.render_resolution()
+    }
+
+    pub fn surface_resolution(&self) -> (u32, u32) {
+        let surface = self.frame_dimensions().surface;
+        (surface.width, surface.height)
+    }
+
+    pub fn render_resolution(&self) -> (u32, u32) {
         self.frame_dimensions().render_dimensions()
     }
 
@@ -756,6 +989,8 @@ impl RenderContext {
                 .map(wgpu::Surface::get_current_texture)
         };
         let Some(screen_texture) = screen_texture else {
+            #[cfg(not(target_arch = "wasm32"))]
+            trace_surface_acquisition("surface_unavailable");
             return false;
         };
         match screen_texture {
@@ -772,7 +1007,11 @@ impl RenderContext {
                     // extent differs from the actual surface texture: that
                     // presents a partially covered frame with stretched rows.
                     drop(surface_texture);
-                    self.set_surface_size(surface_width, surface_height);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    trace_surface_acquisition("extent_mismatch");
+                    if let Err(error) = self.try_set_surface_size(surface_width, surface_height) {
+                        inox_log::debug_log!("Rejected acquired surface extent: {}", error);
+                    }
                     return false;
                 }
                 let surface_view = surface_texture
@@ -783,64 +1022,337 @@ impl RenderContext {
                     surface_view: surface_view.into(),
                     surface_texture,
                 });
+                #[cfg(not(target_arch = "wasm32"))]
+                trace_surface_acquisition("acquired");
                 true
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => false,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                #[cfg(not(target_arch = "wasm32"))]
+                trace_surface_acquisition("timeout_or_occluded");
+                false
+            }
             wgpu::CurrentSurfaceTexture::Outdated
             | wgpu::CurrentSurfaceTexture::Lost
             | wgpu::CurrentSurfaceTexture::Validation => {
+                #[cfg(not(target_arch = "wasm32"))]
+                trace_surface_acquisition("reconfigure_required");
                 self.recreate();
                 false
             }
         }
     }
 
-    pub fn present(&self) {
-        inox_profiler::scoped_profile!("renderer::present");
-        if let Some(surface_data) = self.surface.write().unwrap().take() {
-            self.webgpu.queue.present(surface_data.surface_texture);
-            inox_profiler::gpu_profiler_post_present!(&self.webgpu.queue);
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_surface_before_present(
+        &self,
+        texture: &wgpu::Texture,
+        completed_target: usize,
+        source_index: usize,
+        frame_serial: u32,
+    ) -> bool {
+        match Self::read_surface_rgba8(&self.webgpu, texture) {
+            Ok(stats) => {
+                eprintln!(
+                    "INOX_NATIVE_SURFACE_READBACK frame_serial={} completed_target={} source_index={} width={} height={} format={:?} finite=true nonuniform={} near_white_fraction={:.4} mean_rgb={:.4}/{:.4}/{:.4}",
+                    frame_serial,
+                    completed_target,
+                    source_index,
+                    stats.width,
+                    stats.height,
+                    texture.format(),
+                    stats.nonuniform,
+                    stats.near_white_fraction,
+                    stats.mean_rgb[0],
+                    stats.mean_rgb[1],
+                    stats.mean_rgb[2],
+                );
+                assert!(
+                    stats.nonuniform,
+                    "native surface readback was uniform; the production Blit did not produce a varied frame"
+                );
+                assert!(
+                    stats.near_white_fraction < 0.99,
+                    "native surface readback was nearly all white; the production Blit output is not visible"
+                );
+                true
+            }
+            Err(error) => {
+                eprintln!("INOX_NATIVE_SURFACE_READBACK_UNAVAILABLE reason={error}");
+                false
+            }
         }
     }
 
+    pub fn present(&self) -> bool {
+        inox_profiler::scoped_profile!("renderer::present");
+        let Some(surface_data) = self.surface.write().unwrap().take() else {
+            #[cfg(not(target_arch = "wasm32"))]
+            trace_surface_presented(false);
+            return false;
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut surface_readback = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let completed_target = self.completed_frame_target();
+            let frame_serial = self
+                .global_buffers
+                .constant_data
+                .read()
+                .unwrap()
+                .frame_serial();
+            let sample_target_reached = self.surface_readback_ready.load(Ordering::Acquire);
+            let blit_output = *self.blit_output.read().unwrap();
+            if surface_readback_due(
+                completed_target,
+                frame_serial,
+                sample_target_reached,
+                blit_output,
+            ) && self.surface_readback_pending.swap(false, Ordering::AcqRel)
+            {
+                if let Some((completed_target, source_index, blit_frame_serial)) = blit_output {
+                    let readback_verified = self.read_surface_before_present(
+                        &surface_data.surface_texture.texture,
+                        completed_target,
+                        source_index,
+                        blit_frame_serial,
+                    );
+                    surface_readback = Some((blit_frame_serial, readback_verified));
+                }
+            }
+        }
+
+        self.webgpu.queue.present(surface_data.surface_texture);
+        inox_profiler::gpu_profiler_post_present!(&self.webgpu.queue);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            trace_surface_presented(true);
+            if let Some((frame_serial, readback_verified)) = surface_readback {
+                eprintln!(
+                    "INOX_NATIVE_SURFACE_PRESENTED frame_serial={} readback_verified={}",
+                    frame_serial, readback_verified
+                );
+            }
+        }
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_surface_rgba8(
+        context: &WebGpuContext,
+        texture: &wgpu::Texture,
+    ) -> Result<SurfaceReadbackStats, String> {
+        let width = texture.width();
+        let height = texture.height();
+        if width == 0 || height == 0 {
+            return Err(format!("surface texture has zero extent {width}x{height}"));
+        }
+        let format = texture.format();
+        if decode_surface_pixel(format, [0; 4]).is_none() {
+            return Err(format!(
+                "surface format {format:?} is not supported by the RGBA8 readback"
+            ));
+        }
+
+        let row_bytes = width
+            .checked_mul(4)
+            .ok_or_else(|| "surface row byte count overflowed".to_string())?;
+        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row_bytes = row_bytes
+            .checked_add(alignment - 1)
+            .ok_or_else(|| "surface padded row byte count overflowed".to_string())?
+            & !(alignment - 1);
+        let staging_size = u64::from(padded_row_bytes)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| "surface staging size overflowed".to_string())?;
+        let staging = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Native surface presentation readback"),
+            size: staging_size,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        });
+        let mut encoder = context
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Native surface presentation readback encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row_bytes),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        context.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let map_result = Arc::new(std::sync::Mutex::new(None));
+        let map_result_callback = map_result.clone();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            if let Ok(mut result_slot) = map_result_callback.lock() {
+                *result_slot = Some(result);
+            }
+        });
+        context
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })
+            .map_err(|error| format!("surface readback timed out: {error}"))?;
+        match map_result
+            .lock()
+            .map_err(|_| "surface readback map result lock was poisoned".to_string())?
+            .take()
+        {
+            Some(Ok(())) => {}
+            Some(Err(error)) => return Err(format!("surface staging map failed: {error}")),
+            None => return Err("surface staging map callback did not complete".to_string()),
+        }
+
+        let pixel_count = u64::from(width) * u64::from(height);
+        let mut channel_sums = [0u64; 3];
+        let mut near_white_pixels = 0u64;
+        let mut first_pixel = None;
+        let mut nonuniform = false;
+        {
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|error| format!("surface staging map range failed: {error}"))?;
+            for row in mapped
+                .chunks_exact(padded_row_bytes as usize)
+                .take(height as usize)
+            {
+                for pixel in row[..row_bytes as usize].as_chunks::<4>().0 {
+                    let rgb =
+                        decode_surface_pixel(format, [pixel[0], pixel[1], pixel[2], pixel[3]])
+                            .expect("surface format was validated before readback");
+                    if let Some(first_pixel) = first_pixel {
+                        nonuniform |= first_pixel != rgb;
+                    } else {
+                        first_pixel = Some(rgb);
+                    }
+                    for channel in 0..3 {
+                        channel_sums[channel] += u64::from(rgb[channel]);
+                    }
+                    if rgb.iter().all(|channel| *channel >= 250) {
+                        near_white_pixels += 1;
+                    }
+                }
+            }
+        }
+        staging.unmap();
+
+        let pixel_count = pixel_count as f64;
+        Ok(SurfaceReadbackStats {
+            width,
+            height,
+            mean_rgb: channel_sums.map(|sum| sum as f64 / pixel_count / 255.0),
+            near_white_fraction: near_white_pixels as f64 / pixel_count,
+            nonuniform,
+        })
+    }
+
     pub fn set_surface_size(&self, width: u32, height: u32) {
-        let dimensions = FrameDimensions::new(width, height, 1.0)
-            .expect("clamped frame dimensions must fit checked arithmetic");
-        self.set_frame_dimensions(dimensions);
+        if let Err(error) = self.try_set_surface_size(width, height) {
+            inox_log::debug_log!("Rejected surface resize: {}", error);
+        }
+    }
+
+    /// Validate and atomically propagate a surface resize.
+    pub fn try_set_surface_size(&self, width: u32, height: u32) -> Result<(), FrameResizeError> {
+        let current_dimensions = self.frame_dimensions();
+        let dimensions =
+            FrameDimensions::new(width, height).map_err(FrameResizeError::InvalidDimensions)?;
+        self.set_frame_dimensions_with_previous(current_dimensions, dimensions)
     }
 
     /// Atomically propagates dimensions to the surface, targets, passes, and GPU resources.
     pub fn set_frame_dimensions(&self, dimensions: FrameDimensions) {
+        if let Err(error) = self.try_set_frame_dimensions(dimensions) {
+            inox_log::debug_log!("Rejected frame dimensions: {}", error);
+        }
+    }
+
+    /// Validate and atomically propagate frame dimensions.
+    pub fn try_set_frame_dimensions(
+        &self,
+        dimensions: FrameDimensions,
+    ) -> Result<(), FrameResizeError> {
+        let previous_dimensions = self.frame_dimensions();
+        let dimensions = FrameDimensions::new(dimensions.surface.width, dimensions.surface.height)
+            .map_err(FrameResizeError::InvalidDimensions)?;
+        self.set_frame_dimensions_with_previous(previous_dimensions, dimensions)
+    }
+
+    fn set_frame_dimensions_with_previous(
+        &self,
+        previous_dimensions: FrameDimensions,
+        dimensions: FrameDimensions,
+    ) -> Result<(), FrameResizeError> {
+        validate_frame_storage_requirements(dimensions, &self.capabilities)?;
+        let dimensions_changed = previous_dimensions != dimensions;
         {
             let mut config = self.webgpu.config.write().unwrap();
             config.width = dimensions.surface.width;
             config.height = dimensions.surface.height;
         }
         *self.frame_dimensions.write().unwrap() = dimensions;
-        self.global_buffers
-            .constant_data
-            .write()
-            .unwrap()
-            .set_screen_size(self, dimensions.surface.width, dimensions.surface.height);
+        let mut constant_data = self.global_buffers.constant_data.write().unwrap();
+        constant_data
+            .set_screen_size(self, dimensions.surface.width, dimensions.surface.height)
+            .set_render_size(self, dimensions.render.width, dimensions.render.height)
+            .set_presentation_rect(self, dimensions.presentation_rect);
+        if dimensions_changed {
+            constant_data.invalidate_history(self);
+        }
+        drop(constant_data);
 
         {
+            let render_extent_targets = self.render_extent_targets.read().unwrap();
+            let mip_chain_targets = self.mip_chain_targets.read().unwrap();
             let mut targets = self.render_targets.write().unwrap();
             for target in targets.iter_mut() {
                 let id = *target.id();
-                let mip_count = if self.mip_chain_targets.read().unwrap().contains(&id) {
-                    dimensions.hiz_mip_count()
+                let uses_render_extent = render_extent_targets.contains(&id);
+                let extent = if uses_render_extent {
+                    dimensions.render
+                } else {
+                    dimensions.surface
+                };
+                let mip_count = if mip_chain_targets.contains(&id) {
+                    if uses_render_extent {
+                        dimensions.render_hiz_mip_count()
+                    } else {
+                        dimensions.hiz_mip_count()
+                    }
                 } else {
                     1
                 };
                 target
                     .get_mut()
-                    .set_texture_size(dimensions.surface.width, dimensions.surface.height)
+                    .set_texture_size(extent.width, extent.height)
                     .set_mips_count(mip_count);
                 self.texture_handler.resize_render_target(
                     &self.webgpu.device,
                     &id,
-                    dimensions.surface.width,
-                    dimensions.surface.height,
+                    extent.width,
+                    extent.height,
                     mip_count,
                 );
             }
@@ -885,6 +1397,7 @@ impl RenderContext {
             ),
         );
         self.recreate();
+        Ok(())
     }
 
     pub fn recreate(&self) {
@@ -911,7 +1424,32 @@ impl RenderContext {
         format: TextureFormat,
         usage: TextureUsage,
     ) -> usize {
-        self.create_render_target_with_mip_policy(texture_data, format, usage, texture_data.4 > 1)
+        self.create_render_target_with_mip_policy(
+            texture_data,
+            format,
+            usage,
+            texture_data.4 > 1,
+            RenderTargetResolution::Surface,
+        )
+    }
+
+    /// Create a target at the selected frame extent and preserve its resize role.
+    pub fn create_render_target_with_resolution(
+        &self,
+        texture_data: (u32, u32, u32, u32, u32),
+        format: TextureFormat,
+        usage: TextureUsage,
+        resolution: RenderTargetResolution,
+    ) -> usize {
+        let mip_chain = texture_data.4 > 1;
+        let texture_data = self.target_data_for_resolution(texture_data, resolution, mip_chain);
+        self.create_render_target_with_mip_policy(
+            texture_data,
+            format,
+            usage,
+            mip_chain,
+            resolution,
+        )
     }
 
     /// Create a target whose mip chain is recomputed on every frame resize.
@@ -921,7 +1459,43 @@ impl RenderContext {
         format: TextureFormat,
         usage: TextureUsage,
     ) -> usize {
-        self.create_render_target_with_mip_policy(texture_data, format, usage, true)
+        self.create_render_target_with_mip_policy(
+            texture_data,
+            format,
+            usage,
+            true,
+            RenderTargetResolution::Surface,
+        )
+    }
+
+    pub fn create_mip_chain_render_target_with_resolution(
+        &self,
+        texture_data: (u32, u32, u32, u32, u32),
+        format: TextureFormat,
+        usage: TextureUsage,
+        resolution: RenderTargetResolution,
+    ) -> usize {
+        let texture_data = self.target_data_for_resolution(texture_data, resolution, true);
+        self.create_render_target_with_mip_policy(texture_data, format, usage, true, resolution)
+    }
+
+    fn target_data_for_resolution(
+        &self,
+        mut texture_data: (u32, u32, u32, u32, u32),
+        resolution: RenderTargetResolution,
+        mip_chain: bool,
+    ) -> (u32, u32, u32, u32, u32) {
+        let dimensions = self.frame_dimensions();
+        let extent = dimensions.extent_for_resolution(resolution);
+        texture_data.0 = extent.width;
+        texture_data.1 = extent.height;
+        if mip_chain {
+            texture_data.4 = match resolution {
+                RenderTargetResolution::Surface => dimensions.hiz_mip_count(),
+                RenderTargetResolution::Render => dimensions.render_hiz_mip_count(),
+            };
+        }
+        texture_data
     }
 
     fn create_render_target_with_mip_policy(
@@ -930,6 +1504,7 @@ impl RenderContext {
         format: TextureFormat,
         usage: TextureUsage,
         mip_chain: bool,
+        resolution: RenderTargetResolution,
     ) -> usize {
         let texture = Texture::create_from_format(
             &self.shared_data,
@@ -941,6 +1516,12 @@ impl RenderContext {
         let texture_id = *texture.id();
         if mip_chain {
             self.mip_chain_targets.write().unwrap().insert(texture_id);
+        }
+        if resolution == RenderTargetResolution::Render {
+            self.render_extent_targets
+                .write()
+                .unwrap()
+                .insert(texture_id);
         }
         let mut render_targets = self.render_targets.write().unwrap();
         render_targets.push(texture);

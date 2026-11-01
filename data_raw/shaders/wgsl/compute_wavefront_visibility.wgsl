@@ -3,6 +3,8 @@
 #import "utils.inc"
 #import "matrix_utils.inc"
 #import "geom_utils.inc"
+#import "wavefront_records.inc"
+#import "wavefront_lighting.inc"
 
 struct Reservoir { selected_light_id: u32, candidate_count: u32, weight_sum: f32, target_pdf: f32, selected_weight: f32, age: u32, flags: u32, confidence: f32 };
 struct AoState { visibility: f32, radius: f32, sample_count: u32, flags: u32 };
@@ -17,6 +19,31 @@ struct BvhNode { min: vec3<f32>, miss: i32, max: vec3<f32>, reference: i32 };
 @group(1) @binding(3) var<storage, read_write> direct_accumulator: array<Accumulator>;
 @group(1) @binding(4) var<storage, read_write> ao_state: array<AoState>;
 
+fn finite_scalar(value: f32) -> bool { return value == value && abs(value) < 65504.0; }
+fn finite_vector(value: vec3<f32>) -> bool { return all(value == value) && all(abs(value) < vec3<f32>(65504.0)); }
+fn hash_u32(value: u32) -> u32 {
+    var x = value;
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16u);
+}
+fn sanitize_vector(value: vec3<f32>) -> vec3<f32> {
+    return select(vec3<f32>(0.0), clamp(value, vec3<f32>(0.0), vec3<f32>(65504.0)), finite_vector(value));
+}
+fn safe_normalize(value: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let length_squared = dot(value, value);
+    return select(fallback, value * inverseSqrt(max(length_squared, MATH_EPSILON)),
+        finite_scalar(length_squared) && length_squared > MATH_EPSILON);
+}
+
+fn synthetic_light_source_instance(light_id: u32) -> u32 {
+    if (!scene_index_valid(10u, light_id, 16u)) { return 0xffffffffu; }
+    let light_base = table_offset(10u) + light_id * 16u;
+    if (scene_data[light_base + 15u] != GPULIGHT_SYNTHETIC_EMISSIVE_MARKER) { return 0xffffffffu; }
+    return scene_data[light_base + 14u];
+}
 fn load_bvh(index: u32) -> BvhNode {
     if (!scene_index_valid(7u, index, 8u)) { return BvhNode(vec3<f32>(0.0), -1, vec3<f32>(0.0), -1); }
     let base = table_offset(7u) + index * 8u;
@@ -31,11 +58,11 @@ fn aabb_hit(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, aabb_min
 }
 fn tri_hit(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, v0: vec3<f32>, v1: vec3<f32>, v2: vec3<f32>) -> bool {
     let e1 = v1 - v0; let e2 = v2 - v0; let p = cross(direction, e2); let det = dot(e1, p);
-    if (det <= MATH_EPSILON) { return false; }
+    if (abs(det) <= MATH_EPSILON) { return false; }
     let inv = 1.0 / det; let s = origin - v0; let u = dot(s, p) * inv; let q = cross(s, e1); let v = dot(direction, q) * inv; let t = dot(e2, q) * inv;
     return u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > HIT_EPSILON && t < max_distance;
 }
-fn occluded(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32) -> bool {
+fn occluded(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, ignored_instance: u32) -> bool {
     var tlas_stack: array<i32, 64>; var tlas_sp = 1u; tlas_stack[0] = i32(constant_data.tlas_starting_index); var steps = 0u;
     while (tlas_sp > 0u && steps < 256u) {
         steps += 1u; tlas_sp -= 1u; let node_index = tlas_stack[tlas_sp]; if (node_index < 0) { continue; }
@@ -47,7 +74,8 @@ fn occluded(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32) -> bool 
             continue;
         }
         let instance = u32(node.reference);
-        if (!scene_index_valid(3u, instance, 4u)) { continue; }
+        // Synthetic point representatives lie on their source mesh and must not self-shadow.
+        if (instance == ignored_instance || !scene_index_valid(3u, instance, 4u)) { continue; }
         let ib = table_offset(3u) + instance * 4u;
         let transform_id = scene_data[ib];
         let mesh_index = scene_data[ib + 1u];
@@ -101,26 +129,40 @@ fn occluded(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32) -> bool 
 @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (!packed_scene_valid()) { return; }
-    let width = u32(constant_data.screen_width); let height = u32(constant_data.screen_height);
+    let width = u32(constant_data.render_width); let height = u32(constant_data.render_height);
     if (id.x >= width || id.y >= height) { return; }
     let pixel = id.y * width + id.x;
     let o = pixel * SIZE_OF_DATA_BUFFER_ELEMENT;
     if (o > arrayLength(&gbuffer_world) || arrayLength(&gbuffer_world) - o < SIZE_OF_DATA_BUFFER_ELEMENT
-        || arrayLength(&gbuffer_material) - o < SIZE_OF_DATA_BUFFER_ELEMENT
+        || o > arrayLength(&gbuffer_material) || arrayLength(&gbuffer_material) - o < SIZE_OF_DATA_BUFFER_ELEMENT
         || pixel >= arrayLength(&reservoirs) || pixel >= arrayLength(&direct_accumulator)
         || pixel >= arrayLength(&ao_state)) { return; }
+    let surface_marker = gbuffer_material[o + 1u];
+    if (!finite_scalar(surface_marker) || surface_marker != 1.0) {
+        direct_accumulator[pixel] = Accumulator(vec4<f32>(0.0, 0.0, 0.0, 1.0), vec2<f32>(0.0), 0u, 0u);
+        ao_state[pixel] = AoState(1.0, 1.0, 1u, 0u);
+        return;
+    }
     let position = vec3<f32>(gbuffer_world[o], gbuffer_world[o + 1u], gbuffer_world[o + 2u]);
-    let normal = octahedral_unmapping(unpack2x16float(u32(gbuffer_world[o + 3u])));
+    let normal = octahedral_unmapping(unpack2x16float(bitcast<u32>(gbuffer_world[o + 3u])));
     let reservoir = reservoirs[pixel];
     let light_count = table_count(10u) / 16u;
     var visibility = 1.0;
     if (light_count > 0u && reservoir.selected_light_id < light_count
-        && range_has_words(10u, reservoir.selected_light_id * 16u, 16u)) {
+        && scene_index_valid(10u, reservoir.selected_light_id, 16u)) {
         let lb = table_offset(10u) + reservoir.selected_light_id * 16u;
-        let lp = load_vec3(lb); let to_light = lp - position; let distance = length(to_light);
-        if (dot(normal, to_light) > 0.0) { visibility = select(1.0, 0.0, occluded(position + normal * HIT_EPSILON, normalize(to_light), distance)); }
+        let lp = load_vec3(lb);
+        let to_light = lp - position;
+        let distance_squared = dot(to_light, to_light);
+        if (finite_vector(lp) && finite_scalar(distance_squared) && distance_squared > MATH_EPSILON
+            && dot(normal, to_light) > 0.0) {
+            let distance = sqrt(distance_squared);
+            let direction = safe_normalize(to_light, normal);
+            let ignored_source = synthetic_light_source_instance(reservoir.selected_light_id);
+            visibility = select(1.0, 0.0, occluded(position + normal * HIT_EPSILON, direction, distance, ignored_source));
+        }
     }
-    let seed = f32((pixel ^ constant_data.frame_index) & 1023u) / 1023.0; let phi = 6.2831853 * seed; let tangent = normalize(select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(normal.x) > 0.5)); let bitangent = normalize(cross(normal, tangent)); let ao_dir = normalize(tangent * cos(phi) * 0.7 + bitangent * sin(phi) * 0.7 + normal * 0.7); let ao_visibility = select(0.0, 1.0, !occluded(position + normal * HIT_EPSILON, ao_dir, 1.0));
+    let seed = f32((pixel ^ constant_data.frame_index) & 1023u) / 1023.0; let phi = 6.2831853 * seed; let basis = orthonormal_basis(normal); let ao_dir = safe_normalize(basis.tangent * cos(phi) * 0.7 + basis.bitangent * sin(phi) * 0.7 + normal * 0.7, normal); let ao_visibility = select(0.0, 1.0, !occluded(position + normal * HIT_EPSILON, ao_dir, 1.0, 0xffffffffu));
     var emissive = vec3<f32>(0.0);
     let material_value = gbuffer_material[o];
     if (material_value >= 0.0 && material_value < f32(MAX_NUM_MATERIALS)) {
@@ -136,7 +178,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // Visibility may reject a sampled light on the same emissive surface;
     // restore its own emission after shadow masking without duplicating it
     // when the direct sample remained visible.
-    let direct = direct_accumulator[pixel].radiance_and_weight.xyz * visibility
-        + emissive * (1.0 - visibility);
-    direct_accumulator[pixel].radiance_and_weight = vec4<f32>(direct, 1.0); ao_state[pixel] = AoState(ao_visibility, 1.0, 1u, 0u);
+    let direct = sanitize_vector(direct_accumulator[pixel].radiance_and_weight.xyz * visibility
+        + emissive * (1.0 - visibility));
+    direct_accumulator[pixel].radiance_and_weight = vec4<f32>(direct, 1.0);
+    ao_state[pixel] = AoState(ao_visibility, 1.0, 1u, 0u);
 }

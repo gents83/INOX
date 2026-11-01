@@ -41,8 +41,8 @@ impl Pass for DepthPyramidPass {
         true
     }
     fn resize(&mut self, dimensions: FrameDimensions) {
-        self.dimensions = (dimensions.surface.width, dimensions.surface.height);
-        self.rebuild_mip_bindings(dimensions.hiz_mip_count());
+        self.dimensions = (dimensions.render.width, dimensions.render.height);
+        self.rebuild_mip_bindings(dimensions.render_hiz_mip_count());
     }
     fn create(context: &ContextRc, render_context: &RenderContextRc) -> Self
     where
@@ -181,7 +181,7 @@ impl Pass for DepthPyramidPass {
 impl DepthPyramidPass {
     pub fn set_depth_texture(&mut self, texture: Resource<Texture>) -> &mut Self {
         self.dimensions = texture.get().dimensions();
-        let extent = FrameDimensions::new(self.dimensions.0, self.dimensions.1, 1.0)
+        let extent = FrameDimensions::new(self.dimensions.0, self.dimensions.1)
             .expect("depth texture dimensions must fit checked arithmetic");
         self.rebuild_mip_bindings(extent.hiz_mip_count());
         self

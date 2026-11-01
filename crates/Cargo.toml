@@ -61,7 +61,7 @@ cgmath = { git = "https://github.com/rustgd/cgmath", features = [
     "swizzle",
 ] }
 downcast-rs = { git = "https://github.com/marcianx/downcast-rs" }
-egui = { git = "https://github.com/emilk/egui" }
+egui = { git = "https://github.com/emilk/egui", features = ["default_fonts"] }
 image = { git = "https://github.com/image-rs/image", version = "0.25.0", default-features = false, features = [
     "default-formats",
 ] }

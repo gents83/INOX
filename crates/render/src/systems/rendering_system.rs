@@ -1,6 +1,6 @@
 use inox_core::{
-    implement_unique_system_uid, ContextRc, JobHandlerRw, JobHandlerTrait, JobPriority, System,
-    SystemUID,
+    implement_unique_system_uid, ContextRc, JobHandlerRw, JobHandlerTrait, JobPriority, Phases,
+    System, SystemUID,
 };
 use inox_messenger::Listener;
 use inox_resources::{
@@ -112,16 +112,40 @@ impl System for RenderingSystem {
         self.render_context.change_state(RendererState::Drawing);
 
         let render_context = self.render_context.clone();
-        self.job_handler.add_job(
+        if let Err(error) = self.job_handler.add_phase_job(
+            Phases::EndFrame,
             &Self::system_id(),
             "Render Draw",
             JobPriority::High,
+            &[],
             move || {
                 render_context.submit_command_buffer();
                 render_context.change_state(RendererState::Submitted);
-                render_context.present();
+                if render_context.present() {
+                    static TRACE_COUNT: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let presented_frame =
+                        TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if presented_frame < 3 {
+                        eprintln!("INOX_TRACE_RENDER_PRESENTED frame={}", presented_frame + 1);
+                    }
+                } else {
+                    static SKIPPED_TRACE_COUNT: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let skipped_frame =
+                        SKIPPED_TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if skipped_frame < 3 {
+                        eprintln!(
+                            "INOX_TRACE_RENDER_NOT_PRESENTED frame={} reason=no_acquired_surface",
+                            skipped_frame + 1
+                        );
+                    }
+                }
             },
-        );
+        ) {
+            eprintln!("could not schedule render submission: {error}");
+            return false;
+        }
         true
     }
 

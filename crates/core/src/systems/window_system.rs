@@ -65,6 +65,9 @@ impl System for WindowSystem {
     fn should_run_when_not_focused(&self) -> bool {
         true
     }
+    fn requires_main_thread(&self) -> bool {
+        true
+    }
     fn init(&mut self) {
         // The native window is created hidden and config delivery can occur
         // before this system is scheduled. Show it directly so a missed

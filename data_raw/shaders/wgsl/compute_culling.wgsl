@@ -37,6 +37,7 @@ var texture_hzb: texture_2d<f32>;
 var default_sampler: sampler;
 
 #import "matrix_utils.inc"
+#import "aabb_transform.inc"
 #import "geom_utils.inc"
 
 fn obb_vs_frustum(obb_min: vec3<f32>, obb_max: vec3<f32>, proj: mat4x4<f32>, view: mat4x4<f32>) -> bool {
@@ -80,7 +81,7 @@ fn project_error_to_screen(sphere: vec4<f32>, fov: f32) -> f32 {
     let cot_half_fov = 1. / tan(fov * 0.5);
     let d2 = dot(sphere.xyz, sphere.xyz);
     let r = sphere.w;
-    let projected_radius = (constant_data.screen_height * cot_half_fov * r / sqrt(d2 - r * r));
+    let projected_radius = (constant_data.render_height * cot_half_fov * r / sqrt(d2 - r * r));
     return projected_radius;
 }
 
@@ -98,7 +99,7 @@ fn compute_bounds_error(sphere: vec4<f32>, error: f32, position: vec3<f32>, orie
     let distance_clamped_to_znear = max(distance, constant_data.camera_near);
 	let proj = 1.f / tan(constant_data.camera_fov * 0.5f);
     
-    return (error / distance_clamped_to_znear) * proj * 0.5 * constant_data.screen_height;
+    return (error / distance_clamped_to_znear) * proj * 0.5 * constant_data.render_height;
 }
 
 fn is_lod_visible(meshlet: Meshlet, position: vec3<f32>, orientation: vec4<f32>, scale: vec3<f32>, fov: f32) -> bool {
@@ -125,8 +126,10 @@ fn is_occluded(aabb_min: vec3<f32>, aabb_max: vec3<f32>, view_proj: mat4x4<f32>)
     let proj_max = view_proj * vec4<f32>(aabb_max, 1.0);
     var ndc_min = proj_min.xyz / proj_min.w;
     var ndc_max = proj_max.xyz / proj_max.w;
-    ndc_min = min(ndc_min, ndc_max);
-    ndc_max = max(ndc_min, ndc_max);
+    let original_ndc_min = ndc_min;
+    let original_ndc_max = ndc_max;
+    ndc_min = min(original_ndc_min, original_ndc_max);
+    ndc_max = max(original_ndc_min, original_ndc_max);
     if (ndc_max.z < 0.0 || ndc_min.z > 1.0 || 
         any(ndc_max.xy < vec2<f32>(-1.0)) || any(ndc_min.xy > vec2<f32>(1.0))) {
         return false; // Outside the view frustum
@@ -134,8 +137,8 @@ fn is_occluded(aabb_min: vec3<f32>, aabb_max: vec3<f32>, view_proj: mat4x4<f32>)
 
     let clip_min = clip_to_normalized(ndc_min.xy);
     let clip_max = clip_to_normalized(ndc_max.xy);
-    let width = (clip_max.x - clip_min.x) * constant_data.screen_width;
-    let height = (clip_max.y - clip_min.y) * constant_data.screen_height;
+    let width = (clip_max.x - clip_min.x) * constant_data.render_width;
+    let height = (clip_max.y - clip_min.y) * constant_data.render_height;
     let mip_level = floor(0.5 * log2(max(width, height)));
     var depth_values = vec4<f32>(0.);
     depth_values.x = textureSampleLevel(texture_hzb, default_sampler, vec2<f32>(clip_min.x, clip_min.y), mip_level).r;
@@ -179,10 +182,15 @@ fn main(
         return;
     }
 
-    let bb_min = transform_vector(meshlet.aabb_min, position, transform.orientation, scale);
-    let bb_max = transform_vector(meshlet.aabb_max, position, transform.orientation, scale);
-    let min_obb = min(bb_min, bb_max);
-    let max_obb = max(bb_min, bb_max);
+    let world_bounds = transform_aabb_bounds(
+        meshlet.aabb_min,
+        meshlet.aabb_max,
+        position,
+        transform.orientation,
+        scale,
+    );
+    let min_obb = world_bounds[0];
+    let max_obb = world_bounds[1];
     if(!obb_vs_frustum(min_obb, max_obb, constant_data.proj, culling_data.view)) {
         return;
     }

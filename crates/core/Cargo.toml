@@ -11,8 +11,12 @@ license.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+scheduler-perf-instrumentation = []
+
 [dependencies]
 downcast-rs = { workspace = true }
+inox_graph = { path = "../graph" }
 inox_commands = { path = "../commands" }
 inox_filesystem = { path = "../filesystem" }
 inox_log = { path = "../log" }

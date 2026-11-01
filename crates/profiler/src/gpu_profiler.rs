@@ -31,6 +31,10 @@ pub static GLOBAL_GPU_PROFILER: LazyLock<GlobalGpuProfiler> = LazyLock::new(|| {
 });
 
 impl GpuProfiler {
+    pub fn is_initialized(&self) -> bool {
+        self.wgpu_profiler.is_some()
+    }
+
     pub fn init(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> &mut Self {
         self.wgpu_profiler =
             Some(wgpu_profiler::GpuProfiler::new(device, self.settings.clone()).unwrap());

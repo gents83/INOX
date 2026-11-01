@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc, RwLock,
@@ -7,7 +7,7 @@ use std::{
 };
 
 use inox_bvh::{create_linearized_bvh, BVHTree, GPUBVHNode, AABB};
-use inox_math::{quantize_half, Mat4Ops, Matrix4, VecBase, Vector2, Vector3};
+use inox_math::{quantize_half, InnerSpace, Mat4Ops, Matrix4, VecBase, Vector2, Vector3};
 use inox_resources::{to_slice, Buffer, ResourceId, ResourceTrait};
 use inox_uid::{generate_static_uid_from_string, generate_uid_from_type, Uid};
 
@@ -67,6 +67,324 @@ pub type DynGPUVector = Arc<RwLock<dyn GPUDataVector>>;
 pub type DynGPUBufferMap = HashMap<Uid, DynGPUBuffer>;
 pub type DynGPUVectorMap = HashMap<Uid, DynGPUVector>;
 
+const EMISSIVE_REPRESENTATIVE_COUNT: usize = 4;
+
+#[derive(Clone, Copy)]
+struct EmissiveTriangle {
+    vertices: [Vector3; 3],
+    area: f32,
+}
+
+struct EmissiveCandidate {
+    identity: EmissiveSampleCacheIdentity,
+    transform_id: u32,
+    transform_signature: [u32; 16],
+    matrix: Matrix4,
+    color: [f32; 3],
+    has_area_samples: bool,
+    centroid: Vector3,
+    intensity: f32,
+    representative_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct EmissiveSampleCacheIdentity {
+    pub(crate) source_instance: u32,
+    pub(crate) mesh_id: u32,
+    pub(crate) meshlet_id: u32,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct EmissiveSampleCacheKey {
+    identity: EmissiveSampleCacheIdentity,
+    geometry_generation: u64,
+    transform_signature: [u32; 16],
+    representative_count: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct EmissiveSampleCache {
+    geometry_generation: u64,
+    samples: HashMap<EmissiveSampleCacheKey, Vec<Vector3>>,
+    keys_by_identity: HashMap<EmissiveSampleCacheIdentity, EmissiveSampleCacheKey>,
+    #[cfg(test)]
+    sample_build_count: usize,
+}
+
+impl EmissiveSampleCache {
+    pub(crate) fn get_or_build<F>(
+        &mut self,
+        identity: EmissiveSampleCacheIdentity,
+        transform_signature: [u32; 16],
+        representative_count: usize,
+        build: F,
+    ) -> Vec<Vector3>
+    where
+        F: FnOnce() -> Vec<Vector3>,
+    {
+        let key = EmissiveSampleCacheKey {
+            identity,
+            geometry_generation: self.geometry_generation,
+            transform_signature,
+            representative_count,
+        };
+        if let Some(existing_key) = self.keys_by_identity.get(&identity) {
+            if *existing_key == key {
+                if let Some(samples) = self.samples.get(&key) {
+                    return samples.clone();
+                }
+            }
+            self.samples.remove(existing_key);
+        }
+
+        #[cfg(test)]
+        {
+            self.sample_build_count += 1;
+        }
+
+        let samples = build()
+            .into_iter()
+            .take(representative_count.min(EMISSIVE_REPRESENTATIVE_COUNT))
+            .collect::<Vec<_>>();
+        self.samples.insert(key, samples.clone());
+        self.keys_by_identity.insert(identity, key);
+        samples
+    }
+
+    fn cached_has_area_samples(
+        &self,
+        identity: EmissiveSampleCacheIdentity,
+        transform_signature: [u32; 16],
+    ) -> Option<bool> {
+        let key = self.keys_by_identity.get(&identity)?;
+        if key.geometry_generation != self.geometry_generation
+            || key.transform_signature != transform_signature
+        {
+            return None;
+        }
+        self.samples.get(key).map(|samples| !samples.is_empty())
+    }
+
+    fn retain_active_identities(&mut self, active: &HashSet<EmissiveSampleCacheIdentity>) {
+        let samples = &mut self.samples;
+        self.keys_by_identity.retain(|identity, key| {
+            if active.contains(identity) {
+                true
+            } else {
+                samples.remove(key);
+                false
+            }
+        });
+    }
+
+    pub(crate) fn invalidate_geometry(&mut self) {
+        self.geometry_generation = self.geometry_generation.wrapping_add(1);
+        self.samples.clear();
+        self.keys_by_identity.clear();
+    }
+}
+
+fn emissive_transform_signature(transform: &GPUTransform) -> [u32; 16] {
+    let mut signature = [0; 16];
+    signature[..4].copy_from_slice(&transform.orientation.map(f32::to_bits));
+    signature[4..8].copy_from_slice(&transform.position_scale_x.map(f32::to_bits));
+    signature[8..12].copy_from_slice(&transform.bb_min_scale_y.map(f32::to_bits));
+    signature[12..].copy_from_slice(&transform.bb_max_scale_z.map(f32::to_bits));
+    signature
+}
+
+fn stable_emissive_sample_hash(
+    mesh_id: u32,
+    meshlet_id: u32,
+    transform_id: u32,
+    instance_id: u32,
+    sample_index: u32,
+    salt: u32,
+) -> u32 {
+    let mut hash = 0x9e37_79b9u32;
+    for value in [
+        mesh_id,
+        meshlet_id,
+        transform_id,
+        instance_id,
+        sample_index,
+        salt,
+    ] {
+        hash ^= value
+            .wrapping_add(0x9e37_79b9)
+            .wrapping_add(hash << 6)
+            .wrapping_add(hash >> 2);
+        hash ^= hash >> 16;
+        hash = hash.wrapping_mul(0x7feb_352d);
+        hash ^= hash >> 15;
+        hash = hash.wrapping_mul(0x846c_a68b);
+        hash ^= hash >> 16;
+    }
+    hash
+}
+
+fn emissive_hash_unit(hash: u32) -> f32 {
+    (hash >> 8) as f32 * (1.0 / 16_777_216.0)
+}
+
+fn emissive_meshlet_triangles(
+    indices: &[GPUVertexIndices],
+    vertex_positions: &[GPUVertexPosition],
+    mesh: &GPUMesh,
+    meshlet: &GPUMeshlet,
+    transform: &GPUTransform,
+    matrix: Matrix4,
+) -> Vec<EmissiveTriangle> {
+    let Some(index_start) = usize::try_from(meshlet.indices_offset).ok() else {
+        return Vec::new();
+    };
+    let Some(index_count) = usize::try_from(meshlet.indices_count).ok() else {
+        return Vec::new();
+    };
+    let Some(index_end) = index_start.checked_add(index_count) else {
+        return Vec::new();
+    };
+    if index_count == 0 || index_count % 3 != 0 || index_end > indices.len() {
+        return Vec::new();
+    }
+
+    let bounds_min = Vector3::new(
+        transform.bb_min_scale_y[0],
+        transform.bb_min_scale_y[1],
+        transform.bb_min_scale_y[2],
+    );
+    let bounds_max = Vector3::new(
+        transform.bb_max_scale_z[0],
+        transform.bb_max_scale_z[1],
+        transform.bb_max_scale_z[2],
+    );
+    if ![
+        bounds_min.x,
+        bounds_min.y,
+        bounds_min.z,
+        bounds_max.x,
+        bounds_max.y,
+        bounds_max.z,
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+    {
+        return Vec::new();
+    }
+
+    let mut triangles = Vec::with_capacity(index_count / 3);
+    for index_triangle in indices[index_start..index_end].as_chunks::<3>().0 {
+        let mut vertices = [Vector3::new(0.0, 0.0, 0.0); 3];
+        let mut valid = true;
+        for (corner, index) in index_triangle.iter().enumerate() {
+            let Some(vertex_index) = mesh.vertices_position_offset.checked_add(index.0) else {
+                valid = false;
+                break;
+            };
+            let Some(packed_position) = vertex_positions.get(vertex_index as usize) else {
+                valid = false;
+                break;
+            };
+            let word = packed_position.0;
+            let normalized = Vector3::new(
+                ((word >> 20) & 0x3ff) as f32 / 1023.0,
+                ((word >> 10) & 0x3ff) as f32 / 1023.0,
+                (word & 0x3ff) as f32 / 1023.0,
+            );
+            let local = Vector3::new(
+                bounds_min.x + (bounds_max.x - bounds_min.x) * normalized.x,
+                bounds_min.y + (bounds_max.y - bounds_min.y) * normalized.y,
+                bounds_min.z + (bounds_max.z - bounds_min.z) * normalized.z,
+            );
+            let world = matrix.rotate_point(local);
+            if ![world.x, world.y, world.z].into_iter().all(f32::is_finite) {
+                valid = false;
+                break;
+            }
+            vertices[corner] = world;
+        }
+        if !valid {
+            continue;
+        }
+
+        let area = (vertices[1] - vertices[0])
+            .cross(vertices[2] - vertices[0])
+            .magnitude()
+            * 0.5;
+        if area.is_finite() && area > 0.0 {
+            triangles.push(EmissiveTriangle { vertices, area });
+        }
+    }
+    triangles
+}
+
+fn sample_emissive_triangles(
+    triangles: &[EmissiveTriangle],
+    mesh_id: u32,
+    meshlet_id: u32,
+    transform_id: u32,
+    instance_id: u32,
+    sample_count: usize,
+) -> Vec<Vector3> {
+    if triangles.is_empty() || sample_count == 0 {
+        return Vec::new();
+    }
+
+    let mut distribution = Vec::with_capacity(triangles.len());
+    let mut total_area = 0.0f64;
+    for triangle in triangles {
+        total_area += triangle.area as f64;
+        distribution.push((triangle, total_area));
+    }
+    if !total_area.is_finite() || total_area <= 0.0 {
+        return Vec::new();
+    }
+
+    let mut samples = Vec::with_capacity(sample_count);
+    for sample_index in 0..sample_count {
+        let sample_index = sample_index as u32;
+        let jitter = emissive_hash_unit(stable_emissive_sample_hash(
+            mesh_id,
+            meshlet_id,
+            transform_id,
+            instance_id,
+            sample_index,
+            0x68bc_21eb,
+        ));
+        let target = (sample_index as f64 + jitter as f64) / sample_count as f64 * total_area;
+        let (triangle, _) = distribution
+            .iter()
+            .find(|(_, cumulative_area)| target < *cumulative_area)
+            .unwrap_or_else(|| distribution.last().unwrap());
+
+        let u = emissive_hash_unit(stable_emissive_sample_hash(
+            mesh_id,
+            meshlet_id,
+            transform_id,
+            instance_id,
+            sample_index,
+            0x02e5_be93,
+        ));
+        let v = emissive_hash_unit(stable_emissive_sample_hash(
+            mesh_id,
+            meshlet_id,
+            transform_id,
+            instance_id,
+            sample_index,
+            0x967a_889b,
+        ));
+        let root = u.sqrt();
+        let barycentric = [1.0 - root, root * (1.0 - v), root * v];
+        let point = triangle.vertices[0] * barycentric[0]
+            + triangle.vertices[1] * barycentric[1]
+            + triangle.vertices[2] * barycentric[2];
+        if [point.x, point.y, point.z].into_iter().all(f32::is_finite) {
+            samples.push(point);
+        }
+    }
+    samples
+}
+
 //Alignment should be 4, 8, 16 or 32 bytes
 #[derive(Default)]
 pub struct GlobalBuffers {
@@ -78,6 +396,7 @@ pub struct GlobalBuffers {
     /// arrive in either order.  Packed mesh records need the material index
     /// before emissive-light derivation can run.
     mesh_material_ids: Arc<RwLock<HashMap<MeshId, MaterialId>>>,
+    emissive_sample_cache: Arc<RwLock<EmissiveSampleCache>>,
 }
 unsafe impl Send for GlobalBuffers {}
 unsafe impl Sync for GlobalBuffers {}
@@ -134,13 +453,23 @@ impl GlobalBuffers {
 
     /// Builds bounded point representatives for emissive mesh instances.
     ///
-    /// glTF permits emissive geometry without punctual lights.  Keep the
-    /// existing light table format and binding budget by sampling each
-    /// emissive instance at its first meshlet's world-space centroid.  The
-    /// representative's intensity is proportional to emitted luminance and
-    /// projected area, and all invalid values are discarded.
+    /// Derive up to four deterministic area-weighted points from each emissive
+    /// meshlet's packed triangles. Geometry-less meshlets retain the legacy
+    /// bounding-sphere centroid representative.
+    #[cfg(test)]
+    pub(crate) fn emissive_sample_build_count(&self) -> usize {
+        self.emissive_sample_cache
+            .read()
+            .unwrap()
+            .sample_build_count
+    }
+
     fn synthetic_emissive_lights(&self, current_count: usize) -> Vec<GPULight> {
         if current_count >= PACKED_LIGHT_ALIAS_CAPACITY {
+            self.emissive_sample_cache
+                .write()
+                .unwrap()
+                .retain_active_identities(&HashSet::new());
             return Vec::new();
         }
         let instances = self
@@ -152,12 +481,9 @@ impl GlobalBuffers {
         let meshes = self.buffer::<GPUMesh>().read().unwrap().data().to_vec();
         let meshlets = self.buffer::<GPUMeshlet>().read().unwrap().data().to_vec();
         let materials = self.buffer::<GPUMaterial>().read().unwrap().data().to_vec();
-        let mut result = Vec::new();
+        let mut candidates = Vec::new();
 
-        for instance in instances {
-            if current_count + result.len() >= PACKED_LIGHT_ALIAS_CAPACITY {
-                break;
-            }
+        for (instance_index, instance) in instances.into_iter().enumerate() {
             let Some(mesh) = meshes.get(instance.mesh_id as usize) else {
                 continue;
             };
@@ -203,18 +529,123 @@ impl GlobalBuffers {
             );
             let centroid = matrix.rotate_point(local_centroid);
             let radius = meshlet.bounding_sphere[3].abs();
-            let area = (core::f32::consts::PI * radius * radius).max(0.01);
-            let intensity = strength * luminance * area * 4.0 * core::f32::consts::PI;
-            if !centroid.x.is_finite()
-                || !centroid.y.is_finite()
-                || !centroid.z.is_finite()
-                || !intensity.is_finite()
-                || intensity <= 0.0
-            {
+            let area_estimate = (core::f32::consts::PI * radius * radius).max(0.01);
+            let intensity = strength * luminance * area_estimate * 4.0 * core::f32::consts::PI;
+            if !intensity.is_finite() || intensity <= 0.0 {
                 continue;
             }
-            result.push(GPULight {
-                position: centroid.into(),
+
+            candidates.push(EmissiveCandidate {
+                identity: EmissiveSampleCacheIdentity {
+                    source_instance: instance_index as u32,
+                    mesh_id: instance.mesh_id,
+                    meshlet_id: instance.meshlet_id,
+                },
+                transform_id: instance.transform_id,
+                transform_signature: emissive_transform_signature(transform),
+                matrix,
+                color,
+                has_area_samples: false,
+                centroid,
+                intensity,
+                representative_count: 0,
+            });
+        }
+
+        {
+            let mut cache = self.emissive_sample_cache.write().unwrap();
+            for candidate in &mut candidates {
+                if let Some(has_area_samples) =
+                    cache.cached_has_area_samples(candidate.identity, candidate.transform_signature)
+                {
+                    candidate.has_area_samples = has_area_samples;
+                    continue;
+                }
+
+                let initial_sample = cache.get_or_build(
+                    candidate.identity,
+                    candidate.transform_signature,
+                    1,
+                    || {
+                        let indices = self.buffer::<GPUVertexIndices>();
+                        let indices = indices.read().unwrap();
+                        let vertex_positions = self.buffer::<GPUVertexPosition>();
+                        let vertex_positions = vertex_positions.read().unwrap();
+                        let mesh = &meshes[candidate.identity.mesh_id as usize];
+                        let meshlet = &meshlets[candidate.identity.meshlet_id as usize];
+                        let transform = &transforms[candidate.transform_id as usize];
+                        let triangles = emissive_meshlet_triangles(
+                            indices.data(),
+                            vertex_positions.data(),
+                            mesh,
+                            meshlet,
+                            transform,
+                            candidate.matrix,
+                        );
+                        sample_emissive_triangles(
+                            &triangles,
+                            candidate.identity.mesh_id,
+                            candidate.identity.meshlet_id,
+                            candidate.transform_id,
+                            candidate.identity.source_instance,
+                            1,
+                        )
+                    },
+                );
+                candidate.has_area_samples = !initial_sample.is_empty();
+            }
+        }
+        candidates.retain(|candidate| {
+            candidate.has_area_samples
+                || [
+                    candidate.centroid.x,
+                    candidate.centroid.y,
+                    candidate.centroid.z,
+                ]
+                .into_iter()
+                .all(f32::is_finite)
+        });
+
+        let mut remaining_capacity = PACKED_LIGHT_ALIAS_CAPACITY - current_count;
+        let first_pass_count = candidates.len().min(remaining_capacity);
+        for candidate in candidates.iter_mut().take(first_pass_count) {
+            candidate.representative_count = 1;
+        }
+        remaining_capacity -= first_pass_count;
+
+        while remaining_capacity > 0 {
+            let mut allocated_in_round = false;
+            for candidate in &mut candidates {
+                if candidate.representative_count == 0
+                    || !candidate.has_area_samples
+                    || candidate.representative_count >= EMISSIVE_REPRESENTATIVE_COUNT
+                {
+                    continue;
+                }
+                candidate.representative_count += 1;
+                remaining_capacity -= 1;
+                allocated_in_round = true;
+                if remaining_capacity == 0 {
+                    break;
+                }
+            }
+            if !allocated_in_round {
+                break;
+            }
+        }
+
+        let active_identities = candidates
+            .iter()
+            .map(|candidate| candidate.identity)
+            .collect::<HashSet<_>>();
+        self.emissive_sample_cache
+            .write()
+            .unwrap()
+            .retain_active_identities(&active_identities);
+
+        let make_light = |position: Vector3, intensity: f32, color: [f32; 3], source_instance| {
+            let mut light = GPULight {
+                position: position.into(),
                 light_type: LightType::Point.into(),
                 direction: [0.0, -1.0, 0.0],
                 intensity,
@@ -224,7 +655,70 @@ impl GlobalBuffers {
                 outer_cone_angle: core::f32::consts::PI,
                 _padding1: 0.0,
                 _padding2: 0.0,
-            });
+            };
+            light.set_synthetic_emissive_source_instance(source_instance);
+            light
+        };
+        let mut result = Vec::new();
+        for candidate in candidates {
+            if candidate.representative_count == 0 {
+                continue;
+            }
+            let representatives = {
+                let mut cache = self.emissive_sample_cache.write().unwrap();
+                cache.get_or_build(
+                    candidate.identity,
+                    candidate.transform_signature,
+                    candidate.representative_count,
+                    || {
+                        let indices = self.buffer::<GPUVertexIndices>();
+                        let indices = indices.read().unwrap();
+                        let vertex_positions = self.buffer::<GPUVertexPosition>();
+                        let vertex_positions = vertex_positions.read().unwrap();
+                        let mesh = &meshes[candidate.identity.mesh_id as usize];
+                        let meshlet = &meshlets[candidate.identity.meshlet_id as usize];
+                        let transform = &transforms[candidate.transform_id as usize];
+                        let triangles = emissive_meshlet_triangles(
+                            indices.data(),
+                            vertex_positions.data(),
+                            mesh,
+                            meshlet,
+                            transform,
+                            candidate.matrix,
+                        );
+                        sample_emissive_triangles(
+                            &triangles,
+                            candidate.identity.mesh_id,
+                            candidate.identity.meshlet_id,
+                            candidate.transform_id,
+                            candidate.identity.source_instance,
+                            candidate.representative_count,
+                        )
+                    },
+                )
+            };
+            if representatives.is_empty() {
+                result.push(make_light(
+                    candidate.centroid,
+                    candidate.intensity,
+                    candidate.color,
+                    candidate.identity.source_instance,
+                ));
+                continue;
+            }
+
+            let representative_intensity = candidate.intensity / representatives.len() as f32;
+            if !representative_intensity.is_finite() || representative_intensity <= 0.0 {
+                continue;
+            }
+            result.extend(representatives.into_iter().map(|representative| {
+                make_light(
+                    representative,
+                    representative_intensity,
+                    candidate.color,
+                    candidate.identity.source_instance,
+                )
+            }));
         }
         result
     }
@@ -300,7 +794,11 @@ impl GlobalBuffers {
         // occupied entries so removed lights cannot remain addressable or enter
         // the alias table with stale power.
         let mut active_lights = Vec::with_capacity(light_data.item_count());
-        light_data.for_each_data(|_, _, light| active_lights.push(*light));
+        light_data.for_each_data(|_, _, light| {
+            let mut light = *light;
+            light.clear_synthetic_emissive_source_instance();
+            active_lights.push(light);
+        });
         active_lights.extend(self.synthetic_emissive_lights(active_lights.len()));
         builder.append_typed(
             SceneTableKind::Lights,
@@ -491,6 +989,10 @@ impl GlobalBuffers {
         mesh_data: &MeshData,
     ) -> usize {
         inox_profiler::scoped_profile!("render_buffers::add_mesh");
+        self.emissive_sample_cache
+            .write()
+            .unwrap()
+            .invalidate_geometry();
         self.remove_mesh(render_context, mesh_id, false);
         if mesh_data.vertex_count() == 0 {
             return INVALID_INDEX as _;
@@ -584,26 +1086,32 @@ impl GlobalBuffers {
                 meshes_aabbs.push(transform_bvh_bounds(node, matrix, i as _));
             });
         }
-        if meshes_aabbs.is_empty() {
-            return;
-        }
-        //inox_log::debug_log!("recreate_tlas with {} instances", meshes_aabbs.len());
-        let bvh = BVHTree::new(&meshes_aabbs);
-        let linearized_bvh = create_linearized_bvh(&bvh);
-        let bvh = self.buffer::<GPUBVHNode>();
-        let mut bvh = bvh.write().unwrap();
-        let tlas_range = bvh.allocate(&TLAS_UID, &linearized_bvh).1;
-        let tlas_starting_index = tlas_range.start as _;
+        let tlas_starting_index = if meshes_aabbs.is_empty() {
+            self.buffer::<GPUBVHNode>()
+                .write()
+                .unwrap()
+                .remove(&TLAS_UID);
+            u32::MAX
+        } else {
+            //inox_log::debug_log!("recreate_tlas with {} instances", meshes_aabbs.len());
+            let bvh = BVHTree::new(&meshes_aabbs);
+            let linearized_bvh = create_linearized_bvh(&bvh);
+            let bvh = self.buffer::<GPUBVHNode>();
+            let mut bvh = bvh.write().unwrap();
+            let tlas_range = bvh.allocate(&TLAS_UID, &linearized_bvh).1;
+            let tlas_starting_index = tlas_range.start as _;
+            bvh.data_mut()[tlas_range].iter_mut().for_each(|n| {
+                if n.miss >= 0 {
+                    n.miss += tlas_starting_index as i32;
+                }
+            });
+            bvh.mark_as_dirty(render_context);
+            tlas_starting_index
+        };
         self.tlas_start_index
             .write()
             .unwrap()
             .store(tlas_starting_index, Ordering::SeqCst);
-        bvh.data_mut()[tlas_range].iter_mut().for_each(|n| {
-            if n.miss >= 0 {
-                n.miss += tlas_starting_index as i32;
-            }
-        });
-        bvh.mark_as_dirty(render_context);
     }
     pub fn change_mesh(&self, render_context: &RenderContext, mesh_id: &MeshId, mesh: &mut Mesh) {
         inox_profiler::scoped_profile!("render_buffers::change_mesh");
@@ -655,7 +1163,12 @@ impl GlobalBuffers {
     ) {
         inox_profiler::scoped_profile!("render_buffers::remove_mesh");
 
-        if self.buffer::<GPUMesh>().write().unwrap().remove(mesh_id) {
+        let mesh_removed = { self.buffer::<GPUMesh>().write().unwrap().remove(mesh_id) };
+        if mesh_removed {
+            self.emissive_sample_cache
+                .write()
+                .unwrap()
+                .invalidate_geometry();
             self.mesh_material_ids.write().unwrap().remove(mesh_id);
             self.buffer::<GPUMesh>()
                 .write()
@@ -951,10 +1464,12 @@ impl GlobalBuffers {
         debug_coords: Vector2,
     ) {
         inox_profiler::scoped_profile!("render_context::update_constant_data");
+        let render = render_context.frame_dimensions().render;
         self.constant_data.write().unwrap().update(
             render_context,
             view_proj_near_far_fov,
             (screen_size, debug_coords),
+            Vector2::new(render.width as f32, render.height as f32),
             self.tlas_start_index
                 .read()
                 .unwrap()

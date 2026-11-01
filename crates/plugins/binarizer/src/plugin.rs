@@ -58,7 +58,9 @@ impl Plugin for BinarizerPlugin {
                         &info,
                     );
                     self.pc_id = Binarizer::<PLATFORM_TYPE_PC>::system_id();
-                    context.add_system(inox_core::Phases::PreUpdate, system, None);
+                    context
+                        .add_system(inox_core::Phases::PreUpdate, system, None)
+                        .expect("PC binarizer system registration should be valid");
                 }
                 PLATFORM_TYPE_WEB_NAME => {
                     let system = Binarizer::<PLATFORM_TYPE_WEB>::new(
@@ -68,7 +70,9 @@ impl Plugin for BinarizerPlugin {
                         &info,
                     );
                     self.web_id = Binarizer::<PLATFORM_TYPE_WEB>::system_id();
-                    context.add_system(inox_core::Phases::PreUpdate, system, None);
+                    context
+                        .add_system(inox_core::Phases::PreUpdate, system, None)
+                        .expect("Web binarizer system registration should be valid");
                 }
                 PLATFORM_TYPE_ANDROID_NAME => {
                     inox_log::debug_log!("Binarization for Android platform is not supported yet");

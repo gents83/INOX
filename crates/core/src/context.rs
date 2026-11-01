@@ -4,7 +4,9 @@ use inox_messenger::MessageHubRc;
 use inox_resources::SharedDataRc;
 use inox_time::{Timer, TimerRw};
 
-use crate::{JobHandlerRw, Phases, Scheduler, SchedulerRw, System, SystemEvent, SystemId};
+use crate::{
+    JobHandlerRw, Phases, ScheduleGraphError, Scheduler, SchedulerRw, System, SystemEvent, SystemId,
+};
 
 #[derive(Default)]
 pub struct Context {
@@ -34,14 +36,20 @@ impl Context {
     pub fn job_handler(&self) -> &JobHandlerRw {
         &self.job_handler
     }
-    pub fn add_system<S>(&self, phase: Phases, system: S, dependencies: Option<&[SystemId]>)
+    pub fn add_system<S>(
+        &self,
+        phase: Phases,
+        system: S,
+        dependencies: Option<&[SystemId]>,
+    ) -> Result<(), ScheduleGraphError>
     where
         S: System,
     {
         let id = S::system_id();
         self.scheduler_mut()
-            .add_system(phase, system, dependencies, &self.job_handler);
+            .add_system(phase, system, dependencies, &self.job_handler)?;
         self.message_hub.send_event(SystemEvent::Added(id, phase));
+        Ok(())
     }
     pub fn remove_system(&self, phase: Phases, system_id: &SystemId) {
         self.scheduler_mut().remove_system(phase, system_id);

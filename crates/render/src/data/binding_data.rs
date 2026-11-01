@@ -300,6 +300,12 @@ impl BindingData {
         self.add_buffer_with_id(data.buffer_id(), data, label, info)
     }
 
+    pub fn mark_buffer_as_dirty(&self, buffer_id: BufferId) {
+        self.render_context
+            .binding_data_buffer()
+            .mark_buffer_as_changed(buffer_id);
+    }
+
     fn bind_buffer(&mut self, data_id: BufferId, info: BindingInfo) -> &mut Self {
         inox_profiler::scoped_profile!("binding_data::bind_buffer");
 

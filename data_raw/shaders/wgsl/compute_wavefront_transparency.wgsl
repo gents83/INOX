@@ -31,10 +31,10 @@ fn append_transparent(hit: TransparentHit) {
 @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (!packed_scene_valid()) { return; }
-    // G-buffer and transparency queues are full-resolution resources. Render
-    // scale is applied only by the reconstruction/upscale tail.
-    let width = u32(constant_data.screen_width);
-    let height = u32(constant_data.screen_height);
+    // G-buffer and transparency queues share the fixed render/source extent.
+    // Output scaling is applied only by the reconstruction tail.
+    let width = u32(constant_data.render_width);
+    let height = u32(constant_data.render_height);
     if (id.x >= width || id.y >= height) { return; }
     let pixel = id.y * width + id.x;
     let offset = pixel * SIZE_OF_DATA_BUFFER_ELEMENT;

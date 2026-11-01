@@ -1,4 +1,8 @@
 const WAVEFRONT_RAY_QUEUE_RECORD_STRIDE_WORDS: u32 = 16u;
+const WAVEFRONT_SECONDARY_NEE_RECORD_STRIDE_WORDS: u32 = 8u;
+const RAY_FLAG_PRIMARY_DIFFUSE_DIRECT_ESTIMATED: u32 = 1u;
+const RAY_FLAG_SECONDARY_NEE_ESTIMATED: u32 = 2u;
+const GPULIGHT_SYNTHETIC_EMISSIVE_MARKER: u32 = 0x5746454du;
 const WAVEFRONT_HIT_RECORD_STRIDE_WORDS: u32 = 8u;
 const WAVEFRONT_ACCUMULATION_RECORD_STRIDE_WORDS: u32 = 8u;
 const WAVEFRONT_RESERVOIR_RECORD_STRIDE_WORDS: u32 = 8u;
@@ -43,5 +47,20 @@ struct WavefrontHit {
     primitive_id: u32,
     barycentric: vec2<f32>,
     ray_index: u32,
+    meshlet_index: u32,
+};
+
+struct WavefrontSecondaryNee {
+    origin: vec3<f32>,
+    normal_packed: u32,
+    path_throughput: vec3<f32>,
+    frame_token: u32,
+};
+
+struct WavefrontSurfaceRecord {
+    position: vec4<f32>,
+    normal_packed: u32,
+    material_id: u32,
+    instance_id: u32,
     flags: u32,
 };

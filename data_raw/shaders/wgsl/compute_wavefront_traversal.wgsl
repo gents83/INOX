@@ -121,7 +121,7 @@ fn intersect_triangle(
     let e2 = v2 - v0;
     let p = cross(direction, e2);
     let determinant = dot(e1, p);
-    if (determinant <= MATH_EPSILON) {
+    if (abs(determinant) <= MATH_EPSILON) {
         return vec3<f32>(max_distance, 0.0, 0.0);
     }
     let inverse_determinant = 1.0 / determinant;
@@ -221,7 +221,7 @@ fn trace_blas(
                 best.visibility_id = ((instance_id + 1u) << 8u) | triangle;
                 best.primitive_id = triangle;
                 best.barycentric = result.yz;
-                best.flags = 1u;
+                best.meshlet_index = mesh.meshlets_offset + u32(node.reference);
             }
         }
     }

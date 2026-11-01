@@ -74,9 +74,9 @@ fn rotate_vector(v: vec3<f32>, orientation: vec4<f32>) -> vec3<f32>
     return v + 2. * cross(orientation.xyz, cross(orientation.xyz, v) + orientation.w * v);
 }
 
-fn transform_vector(v: vec3<f32>, position: vec3<f32>, orientation: vec4<f32>, scale: vec3<f32>) -> vec3<f32> 
+fn transform_vector(v: vec3<f32>, position: vec3<f32>, orientation: vec4<f32>, scale: vec3<f32>) -> vec3<f32>
 {
-    return rotate_vector(v, orientation) * scale + position;
+    return rotate_vector(v * scale, orientation) + position;
 }
 
 fn matrix_from_translation(translation: vec3<f32>) -> mat4x4<f32> {
@@ -117,10 +117,11 @@ fn matrix_from_orientation(q: vec4<f32>) -> mat4x4<f32> {
     let m22 = 1.0 - 2.0 * (xx + yy);
 
     // Utilizza la funzione mat4x4 per creare la matrice 4x4
+    // Matrix constructor arguments are columns; match rotate_vector's quaternion rotation.
     return mat4x4<f32>(
-        vec4<f32>(m00, m01, m02, 0.0),
-        vec4<f32>(m10, m11, m12, 0.0),
-        vec4<f32>(m20, m21, m22, 0.0),
+        vec4<f32>(m00, m10, m20, 0.0),
+        vec4<f32>(m01, m11, m21, 0.0),
+        vec4<f32>(m02, m12, m22, 0.0),
         vec4<f32>(0.0, 0.0, 0.0, 1.0)
     );
 }

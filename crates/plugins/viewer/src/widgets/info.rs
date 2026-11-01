@@ -10,7 +10,7 @@ use inox_math::{
 use inox_messenger::Listener;
 use inox_platform::{MouseEvent, MouseState, WindowEvent};
 use inox_render::{
-    DrawEvent, GPULight, Light, LightType, Mesh, MeshFlags, MeshId, RenderContextRc,
+    DrawEvent, GPULight, Light, LightType, Mesh, MeshFlags, MeshId, RenderContext, RenderContextRc,
     CONSTANT_DATA_FLAGS_DISPLAY_BASE_COLOR, CONSTANT_DATA_FLAGS_DISPLAY_BITANGENT,
     CONSTANT_DATA_FLAGS_DISPLAY_DEPTH_BUFFER, CONSTANT_DATA_FLAGS_DISPLAY_MESHLETS,
     CONSTANT_DATA_FLAGS_DISPLAY_MESHLETS_LOD_LEVEL, CONSTANT_DATA_FLAGS_DISPLAY_METALLIC,
@@ -19,7 +19,7 @@ use inox_render::{
     CONSTANT_DATA_FLAGS_DISPLAY_TANGENT, CONSTANT_DATA_FLAGS_DISPLAY_UV_0,
     CONSTANT_DATA_FLAGS_DISPLAY_UV_1, CONSTANT_DATA_FLAGS_DISPLAY_UV_2,
     CONSTANT_DATA_FLAGS_DISPLAY_UV_3, CONSTANT_DATA_FLAGS_NONE, CONSTANT_DATA_FLAGS_USE_IBL,
-    DENOISER_BILATERAL, DENOISER_NONE, MAX_LOD_LEVELS, UPSCALER_SPATIAL, UPSCALER_TEMPORAL,
+    DENOISER_BILATERAL, DENOISER_NONE, MAX_LOD_LEVELS, MAX_PRIMARY_RAYS_PER_FRAME,
 };
 use inox_resources::{DataTypeResourceEvent, Resource, ResourceEvent};
 use inox_scene::{Camera, Object, ObjectId, Scene};
@@ -27,6 +27,36 @@ use inox_ui::{implement_widget_data, ComboBox, DragValue, UIWidget, Window};
 use inox_uid::INVALID_UID;
 
 use crate::events::{WidgetEvent, WidgetType};
+
+const QUALITY_PRESET_PREVIEW: usize = 0;
+const QUALITY_PRESET_REFERENCE: usize = 1;
+const QUALITY_PRESET_CUSTOM: usize = 2;
+const PREVIEW_TARGET_SPP: u32 = 8;
+const PREVIEW_RAYS_PER_FRAME: u32 = 262_144;
+const REFERENCE_TARGET_SPP: u32 = 256;
+const REFERENCE_NEE_SAMPLES: u32 = 4;
+const REFERENCE_BOUNCES: u32 = 8;
+
+#[cfg(test)]
+pub(crate) fn reference_quality_values() -> [u32; 4] {
+    [
+        REFERENCE_TARGET_SPP,
+        MAX_PRIMARY_RAYS_PER_FRAME,
+        REFERENCE_NEE_SAMPLES,
+        REFERENCE_BOUNCES,
+    ]
+}
+
+pub(crate) fn apply_reference_quality(render_context: &RenderContext) {
+    let constants = render_context.global_buffers().constant_data.clone();
+    constants
+        .write()
+        .unwrap()
+        .set_target_spp(render_context, REFERENCE_TARGET_SPP)
+        .set_max_rays_per_frame(render_context, MAX_PRIMARY_RAYS_PER_FRAME)
+        .set_secondary_nee_samples(render_context, REFERENCE_NEE_SAMPLES)
+        .set_num_bounces(render_context, REFERENCE_BOUNCES);
+}
 
 #[derive(Clone)]
 struct MeshInfo {
@@ -77,6 +107,7 @@ struct Data {
     show_lights: bool,
     use_image_base_lighting_source: bool,
     freeze_culling_camera: bool,
+    quality_preset: usize,
     visualization_debug_selected: usize,
     visualization_debug_choices: Vec<(u32, &'static str)>,
     mouse_coords: Vector2,
@@ -120,6 +151,7 @@ impl Info {
             show_lights: false,
             use_image_base_lighting_source: false,
             freeze_culling_camera: false,
+            quality_preset: QUALITY_PRESET_CUSTOM,
             visualization_debug_selected: 0,
             visualization_debug_choices: vec![
                 (CONSTANT_DATA_FLAGS_NONE, "None"),
@@ -521,6 +553,142 @@ impl Info {
                             }
                         }
                         ui.horizontal(|ui| {
+                            ui.label("Path tracing quality:");
+                            let mut preset = data.quality_preset;
+                            let combo_box = ComboBox::from_id_salt("Path tracing quality")
+                                .selected_text(match preset {
+                                    QUALITY_PRESET_PREVIEW => "Preview",
+                                    QUALITY_PRESET_REFERENCE => "Reference",
+                                    _ => "Custom",
+                                })
+                                .show_ui(ui, |ui| {
+                                    let mut changed = false;
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut preset,
+                                            QUALITY_PRESET_PREVIEW,
+                                            "Preview",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut preset,
+                                            QUALITY_PRESET_REFERENCE,
+                                            "Reference",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut preset,
+                                            QUALITY_PRESET_CUSTOM,
+                                            "Custom",
+                                        )
+                                        .changed();
+                                    changed
+                                });
+                            if combo_box.inner == Some(true) {
+                                data.quality_preset = preset;
+                                if preset == QUALITY_PRESET_REFERENCE {
+                                    apply_reference_quality(&data.params.render_context);
+                                } else if preset == QUALITY_PRESET_PREVIEW {
+                                    let render_context = &data.params.render_context;
+                                    let constants =
+                                        render_context.global_buffers().constant_data.clone();
+                                    constants
+                                        .write()
+                                        .unwrap()
+                                        .set_target_spp(render_context, PREVIEW_TARGET_SPP)
+                                        .set_max_rays_per_frame(
+                                            render_context,
+                                            PREVIEW_RAYS_PER_FRAME,
+                                        )
+                                        .set_secondary_nee_samples(render_context, 1);
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Target SPP:");
+                            let mut target_spp = data
+                                .params
+                                .render_context
+                                .global_buffers()
+                                .constant_data
+                                .read()
+                                .unwrap()
+                                .target_spp();
+                            if ui
+                                .add(DragValue::new(&mut target_spp).range(1..=256))
+                                .changed()
+                            {
+                                data.quality_preset = QUALITY_PRESET_CUSTOM;
+                                data.params
+                                    .render_context
+                                    .global_buffers()
+                                    .constant_data
+                                    .write()
+                                    .unwrap()
+                                    .set_target_spp(&data.params.render_context, target_spp);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Primary rays per frame:");
+                            let mut rays_per_frame = data
+                                .params
+                                .render_context
+                                .global_buffers()
+                                .constant_data
+                                .read()
+                                .unwrap()
+                                .max_rays_per_frame();
+                            if ui
+                                .add(
+                                    DragValue::new(&mut rays_per_frame)
+                                        .range(1..=MAX_PRIMARY_RAYS_PER_FRAME),
+                                )
+                                .changed()
+                            {
+                                data.quality_preset = QUALITY_PRESET_CUSTOM;
+                                data.params
+                                    .render_context
+                                    .global_buffers()
+                                    .constant_data
+                                    .write()
+                                    .unwrap()
+                                    .set_max_rays_per_frame(
+                                        &data.params.render_context,
+                                        rays_per_frame,
+                                    );
+                            }
+                            ui.small("clamped to the adapter's queue capacity");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Secondary NEE samples:");
+                            let mut nee_samples = data
+                                .params
+                                .render_context
+                                .global_buffers()
+                                .constant_data
+                                .read()
+                                .unwrap()
+                                .secondary_nee_samples();
+                            if ui
+                                .add(DragValue::new(&mut nee_samples).range(1..=4))
+                                .changed()
+                            {
+                                data.quality_preset = QUALITY_PRESET_CUSTOM;
+                                data.params
+                                    .render_context
+                                    .global_buffers()
+                                    .constant_data
+                                    .write()
+                                    .unwrap()
+                                    .set_secondary_nee_samples(
+                                        &data.params.render_context,
+                                        nee_samples,
+                                    );
+                            }
+                        });
+                        ui.horizontal(|ui| {
                             ui.label("Indirect light bounces: ");
                             let mut indirect_light_num_bounces = {
                                 let v = data
@@ -580,60 +748,20 @@ impl Info {
                                 .to_string(),
                             );
                         });
-                        ui.horizontal(|ui| {
-                            ui.label("Upscaler: ");
-                            let mut mode = data
-                                .params
-                                .render_context
-                                .global_buffers()
-                                .constant_data
-                                .read()
-                                .unwrap()
-                                .upscaler_mode();
-                            let changed = ui.add(DragValue::new(&mut mode).range(0..=2)).changed();
-                            if changed {
-                                data.params
-                                    .render_context
-                                    .global_buffers()
-                                    .constant_data
-                                    .write()
-                                    .unwrap()
-                                    .set_upscaler_mode(&data.params.render_context, mode)
-                                    .set_frame_index(&data.params.render_context, 0);
-                            }
-                            ui.small(
-                                (match mode {
-                                    UPSCALER_TEMPORAL => "temporal",
-                                    UPSCALER_SPATIAL => "spatial",
-                                    _ => "native",
-                                })
-                                .to_string(),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Render scale: ");
-                            let mut scale = data
-                                .params
-                                .render_context
-                                .global_buffers()
-                                .constant_data
-                                .read()
-                                .unwrap()
-                                .render_scale();
-                            let changed = ui
-                                .add(DragValue::new(&mut scale).range(0.25..=1.0).speed(0.01))
-                                .changed();
-                            if changed {
-                                data.params
-                                    .render_context
-                                    .global_buffers()
-                                    .constant_data
-                                    .write()
-                                    .unwrap()
-                                    .set_render_scale(&data.params.render_context, scale)
-                                    .set_frame_index(&data.params.render_context, 0);
-                            }
-                        });
+                        let dimensions = data.params.render_context.frame_dimensions();
+                        let fit = dimensions.presentation_rect;
+                        let upscaler = if fit.width == dimensions.render.width
+                            && fit.height == dimensions.render.height
+                        {
+                            "native"
+                        } else if fit.width < dimensions.render.width
+                            || fit.height < dimensions.render.height
+                        {
+                            "downsample"
+                        } else {
+                            "spatial (bilinear)"
+                        };
+                        ui.label(format!("Upscaler: {upscaler}"));
                         ui.horizontal(|ui| {
                             ui.label("Transparency layers: ");
                             let mut layers = data

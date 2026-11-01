@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use inox_core::ContextRc;
 use inox_render::{
-    BindingData, BindingFlags, BindingInfo, CommandBuffer, ComputePass, ComputePassData,
+    AsBinding, BindingData, BindingFlags, BindingInfo, CommandBuffer, ComputePass, ComputePassData,
     ConstantDataRw, GPUVector, Pass, RenderContext, RenderContextRc, ShaderStage, TextureView,
 };
 use inox_resources::{DataTypeResource, Resource};
@@ -11,7 +11,8 @@ use inox_uid::{generate_random_uid, generate_static_uid_from_string, Uid};
 use crate::{
     negotiated_queue_capacity_limits, queue_capacity_for_resolution,
     queue_capacity_limits_for_extent, queue_capacity_u32, wavefront_auxiliary_bindings,
-    AccumulationRecord, QueueHeader, RadiancePackedData, TransparentHitRecord, WAVEFRONT_SCENE_ID,
+    AccumulationRecord, DispatchArgs, QueueHeader, RadiancePackedData, TransparentHitRecord,
+    WAVEFRONT_SCENE_ID,
 };
 
 pub const COMPUTE_WAVEFRONT_TRANSPARENCY_PIPELINE: &str =
@@ -25,6 +26,8 @@ pub const WAVEFRONT_TRANSPARENT_QUEUE_ID: Uid =
     generate_static_uid_from_string("WF_TRANSPARENT_QUEUE");
 pub const WAVEFRONT_TRANSPARENT_HEADER_ID: Uid =
     generate_static_uid_from_string("WF_TRANSPARENT_HEADER");
+pub const WAVEFRONT_TRANSPARENT_DISPATCH_ARGS_ID: Uid =
+    generate_static_uid_from_string("WF_TRANSPARENT_ARGS");
 
 pub struct ComputeWavefrontTransparencyPass {
     compute_pass: Resource<ComputePass>,
@@ -44,8 +47,8 @@ pub struct ComputeWavefrontTransparencyResolvePass {
     constant_data: ConstantDataRw,
     queue: GPUVector<TransparentHitRecord>,
     header: GPUVector<QueueHeader>,
+    dispatch_args: GPUVector<DispatchArgs>,
     final_accumulator: GPUVector<AccumulationRecord>,
-    dimensions: (u32, u32),
 }
 
 unsafe impl Send for ComputeWavefrontTransparencyPass {}
@@ -258,7 +261,9 @@ impl Pass for ComputeWavefrontTransparencyResolvePass {
         COMPUTE_WAVEFRONT_TRANSPARENCY_RESOLVE_NAME
     }
     fn is_active(&self, _render_context: &RenderContext) -> bool {
-        !self.final_accumulator.read().unwrap().is_empty() && !self.queue.read().unwrap().is_empty()
+        !self.final_accumulator.read().unwrap().is_empty()
+            && !self.queue.read().unwrap().is_empty()
+            && !self.dispatch_args.read().unwrap().is_empty()
     }
     fn create(context: &ContextRc, render_context: &RenderContextRc) -> Self {
         let data = ComputePassData {
@@ -286,10 +291,12 @@ impl Pass for ComputeWavefrontTransparencyResolvePass {
             header: render_context
                 .global_buffers()
                 .vector_with_id(wavefront_auxiliary_bindings().transparent_header),
+            dispatch_args: render_context
+                .global_buffers()
+                .vector_with_id(WAVEFRONT_TRANSPARENT_DISPATCH_ARGS_ID),
             final_accumulator: render_context
                 .global_buffers()
                 .vector_with_id(crate::WAVEFRONT_FINAL_ACCUMULATOR_ID),
-            dimensions: (0, 0),
         }
     }
     fn init(&mut self, render_context: &RenderContext) {
@@ -344,33 +351,23 @@ impl Pass for ComputeWavefrontTransparencyResolvePass {
             .get_mut()
             .init(render_context, &mut self.binding_data, None);
     }
-    fn resize(&mut self, dimensions: inox_render::FrameDimensions) {
-        self.set_dimensions(dimensions.render_dimensions());
-    }
-
     fn update(
         &mut self,
         render_context: &RenderContext,
         _surface_view: &TextureView,
         command_buffer: &mut CommandBuffer,
     ) {
-        if self.queue.read().unwrap().is_empty() {
+        if self.dispatch_args.read().unwrap().is_empty() {
             return;
         }
-        self.compute_pass.get().dispatch(
+        let buffers = render_context.buffers();
+        let dispatch_args_id = self.dispatch_args.read().unwrap().buffer_id();
+        self.compute_pass.get().dispatch_indirect(
             render_context,
             &mut self.binding_data,
             command_buffer,
-            self.queue.read().unwrap().len().div_ceil(64) as u32,
-            1,
-            1,
+            &buffers,
+            dispatch_args_id,
         );
-    }
-}
-
-impl ComputeWavefrontTransparencyResolvePass {
-    pub fn set_dimensions(&mut self, dimensions: (u32, u32)) -> &mut Self {
-        self.dimensions = dimensions;
-        self
     }
 }

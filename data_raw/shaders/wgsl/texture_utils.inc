@@ -19,6 +19,8 @@ var texture_5: texture_2d_array<f32>;
 var texture_6: texture_2d_array<f32>;
 @group(2) @binding(7)
 var texture_7: texture_2d_array<f32>;
+@group(2) @binding(8)
+var texture_8: texture_2d_array<f32>;
 #endif
 
 
@@ -55,6 +57,7 @@ fn sample_texture(tex_coords_and_texture_index: vec3<f32>) -> vec4<f32> {
         case 4u: { v = textureSampleLevel(texture_5, default_sampler, tex_coords.xy, layer_index, 0.); }
         case 5u: { v = textureSampleLevel(texture_6, default_sampler, tex_coords.xy, layer_index, 0.); }
         case 6u: { v = textureSampleLevel(texture_7, default_sampler, tex_coords.xy, layer_index, 0.); }
+        case 7u: { v = textureSampleLevel(texture_8, default_sampler, tex_coords.xy, layer_index, 0.); }
         default { v = textureSampleLevel(texture_1, default_sampler, tex_coords.xy, layer_index, 0.); }
     };
 #endif

@@ -41,7 +41,12 @@ impl Pass for ComputeWavefrontVisibilityPass {
         COMPUTE_WAVEFRONT_VISIBILITY_NAME
     }
     fn is_active(&self, _render_context: &RenderContext) -> bool {
-        !self.scene_data.read().unwrap().is_empty() && !self.reservoirs.read().unwrap().is_empty()
+        !self.scene_data.read().unwrap().is_empty()
+            && !self.gbuffer_world.read().unwrap().is_empty()
+            && !self.gbuffer_material.read().unwrap().is_empty()
+            && !self.reservoirs.read().unwrap().is_empty()
+            && !self.direct_accumulator.read().unwrap().is_empty()
+            && !self.ao_state.read().unwrap().is_empty()
     }
     fn create(context: &ContextRc, render_context: &RenderContextRc) -> Self {
         let data = ComputePassData {

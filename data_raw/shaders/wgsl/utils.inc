@@ -285,7 +285,27 @@ fn vertex_attribute_offset(vertex_attribute_layout: u32, attribute_to_check: u32
     }
     return -1;
 }
-fn vertex_layout_stride(vertex_attribute_layout: u32) -> u32 
+fn vertex_layout_stride(vertex_attribute_layout: u32) -> u32
 {
     return countOneBits((vertex_attribute_layout & 0x0000FFFFu));
+}
+
+struct OrthonormalBasis {
+    tangent: vec3<f32>,
+    bitangent: vec3<f32>,
+}
+
+fn orthonormal_basis(normal: vec3<f32>) -> OrthonormalBasis {
+    let abs_normal = abs(normal);
+    var helper_axis = vec3<f32>(1.0, 0.0, 0.0);
+    if (abs_normal.x <= abs_normal.y && abs_normal.x <= abs_normal.z) {
+        helper_axis = vec3<f32>(1.0, 0.0, 0.0);
+    } else if (abs_normal.y <= abs_normal.z) {
+        helper_axis = vec3<f32>(0.0, 1.0, 0.0);
+    } else {
+        helper_axis = vec3<f32>(0.0, 0.0, 1.0);
+    }
+    let tangent = normalize(cross(helper_axis, normal));
+    let bitangent = normalize(cross(normal, tangent));
+    return OrthonormalBasis(tangent, bitangent);
 }

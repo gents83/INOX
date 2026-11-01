@@ -24,10 +24,11 @@ inox_resources = { path = "../resources" }
 inox_profiler = { path = "../profiler" }
 inox_scene = { path = "../scene" }
 inox_uid = { path = "../uid" }
+wgpu = { workspace = true }
 
 [dev-dependencies]
 futures = { workspace = true }
 inox_binarizer = { path = "../plugins/binarizer" }
 inox_platform = { path = "../platform" }
+inox_ui = { path = "../ui" }
 inox_resources = { path = "../resources" }
-wgpu = { workspace = true }

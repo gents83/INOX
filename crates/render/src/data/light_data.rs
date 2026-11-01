@@ -13,6 +13,9 @@ pub enum LightType {
     Spot = 1 << 2,
 }
 
+/// Marker stored in GPULight padding for packed synthetic emissive representatives.
+pub const GPULIGHT_SYNTHETIC_EMISSIVE_MARKER: u32 = 0x5746_454d;
+
 #[repr(C)]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
 #[serde(crate = "inox_serialize")]
@@ -53,6 +56,24 @@ impl Default for GPULight {
 }
 
 impl GPULight {
+    /// Tags a packed synthetic emitter with its source scene-instance index.
+    pub fn set_synthetic_emissive_source_instance(&mut self, instance_id: u32) {
+        self._padding1 = f32::from_bits(instance_id);
+        self._padding2 = f32::from_bits(GPULIGHT_SYNTHETIC_EMISSIVE_MARKER);
+    }
+
+    /// Returns the source instance for a synthetic emissive representative.
+    pub fn synthetic_emissive_source_instance(&self) -> Option<u32> {
+        (self._padding2.to_bits() == GPULIGHT_SYNTHETIC_EMISSIVE_MARKER)
+            .then(|| self._padding1.to_bits())
+    }
+
+    /// Clears metadata from an ordinary punctual light before scene packing.
+    pub fn clear_synthetic_emissive_source_instance(&mut self) {
+        self._padding1 = 0.0;
+        self._padding2 = 0.0;
+    }
+
     /// Returns the finite, non-negative importance used by packed light sampling.
     pub fn sampling_power(&self) -> f32 {
         let color_luminance =

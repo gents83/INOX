@@ -227,12 +227,12 @@ Task 9 results are recorded in `.superpowers/sdd/2026-09-17-wavefront-audit-grap
 - [x] Full workspace tests: `RUSTFLAGS= cargo test --workspace --manifest-path ./crates/Cargo.toml` passed with exit 0; all reported tests passed.
 - [x] Workspace clippy: `RUSTFLAGS= cargo clippy --workspace --all-targets --manifest-path ./crates/Cargo.toml --no-deps -- -D warnings` passed with exit 0 and no warnings.
 - [x] Native release build: `RUSTFLAGS= cargo build --manifest-path ./crates/Cargo.toml --release` passed with exit 0.
-- [ ] Native viewer full smoke: after ping-pong queue reuse and aggregate budgeting, the rebuilt viewer reaches startup, dimensions, graph, complete queue-header, and no-overflow markers without the previous out-of-memory failure; the bounded startup run ends by intentional timeout, so no full-frame pass is claimed.
+- [x] Native viewer smoke: the initial bounded run ended at timeout, but later native queue/OOM and Cornell smokes reached complete/no-overflow headers and passed geometry/color gates across multiple output sizes. This supersedes the initial incomplete smoke; see the 2026-09-18 queue and Cornell smoke reports.
 - [x] PC/Web binarizers and generated-data validation passed. PC and Web launcher invocations exited 0; each `cargo test -p inox_binarizer --tests` run passed mesh (1), shader bindings (5), and shader compiler (12) tests.
 - [x] WASM check and release build passed for `wasm32-unknown-unknown` with the configured encoded flags.
 - [x] Pinned `wasm-bindgen-cli v0.2.128` installation and temporary web binding generation passed; generated output was removed and not published.
 - [ ] Browser WebGPU smoke: the fixed pipeline capture now returns DOM diagnostics. Normal headless Chrome and the `--disable-gpu` SwiftShader fallback both leave `navigator.gpu.requestAdapter()` unresolved; the smoke reports an explicit error-free `adapter-timeout` capability skip, not a pass, and no browser artifacts are published.
-- [ ] Existing strict pipeline: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'D:/PROJECTS/gents83/INOX/scripts/validate_wavefront_pipeline.ps1' -NativeViewerSmokeSeconds 10` exceeded the 600-second tool timeout during workspace recompilation and was stopped before native/browser stages; no output was published. The exact result and final status audit are recorded in the Task 10 report.
+- [ ] Monolithic strict pipeline: the prior run exceeded 600 seconds during workspace recompilation. I did not rerun it because the script begins by deleting `data/pc`, `data/web`, and `output`; those existing generated directories were preserved. Its workspace/native, Clippy, WASM, and PC/Web binarizer stages have since passed individually. Browser WebGPU remains an explicit `adapter-timeout` capability skip, so the artifact-publish gate stays closed; details are in the Task 10 report.
 
 Task 10 exact commands and observed results are recorded in `.superpowers/sdd/2026-09-17-wavefront-audit-graph/task-10-report.md`.
 
@@ -329,3 +329,403 @@ Task 2 results are recorded in `.superpowers/sdd/2026-09-23-wavefront-resolution
 ### Review
 
 The first 3820x2117 run showed that queue capacity alone was not the full issue: full-resolution targets, G-buffer vectors, reservoirs, AO, accumulators, and the 2 GiB discrete-native queue policy exceeded the usable device budget. Large native extents now select the conservative 512 MiB aggregate queue fallback while the validated 1916x1125 maximize extent retains the 2 GiB policy; truncation remains visible through queue diagnostics. Render-target replacement also destroys and polls old resources before allocation, preserving later shrink/regrowth. Focused graphics transport (45), graphics integration (11), render frame-dimension (11), affected clippy, formatting, and a rebuilt native 3820x2117 Cornell smoke passed without OOM; the smoke reached the Cornell image-pass marker with bounded coverage (0.507) rather than claiming a no-overflow/full-coverage result.
+
+## Unified DAG scheduler — 2026-10-02
+
+- [x] Extract generic graph nodes, dependencies, ready selection, stable topological validation, and render resource validation into focused `inox_graph` modules; rename `PassNode` to `Node`.
+- [x] Integrate fixed phase barriers and individual job nodes into the shared DAG; preserve worker-pool execution and add per-phase `WaitAll` / selected-priority wait policy.
+- [x] Replace per-system dependency polling with graph edges and migrate phase-aware job submission callers.
+- [x] Run graph/core/viewer/render native and WASM checks, formatting, and changed-crate Clippy; record exact results below.
+
+### Review
+
+Baseline before implementation: `RUSTFLAGS= cargo test --manifest-path crates/Cargo.toml -p inox_graph -p inox_core` passed (10 graph tests and 6 core scheduler tests). Focused graph tests passed (16 total including generic and resource contracts), core scheduler/graph/job tests passed (18), viewer pass-order tests passed (13), and render tests passed (43).
+
+Final verification passed: `RUSTFLAGS= cargo test --workspace --manifest-path crates/Cargo.toml`; `RUSTFLAGS= cargo fmt --manifest-path crates/Cargo.toml --all -- --check`; `RUSTFLAGS= cargo clippy --workspace --all-targets --manifest-path crates/Cargo.toml --no-deps -- -D warnings`; and `RUSTFLAGS= cargo check --target wasm32-unknown-unknown --manifest-path crates/Cargo.toml -p inox_graph -p inox_core -p inox_render -p inox_viewer`. The WASM check emitted existing target-specific unused-variable/import warnings in `pathtracing_common.rs` and `viewer.rs`; it completed successfully. The Windows workspace test run also required normalizing CRLF in one graphics source-contract test before it passed. Final review follow-up: rejected graph-job submissions now roll back their category pending count; the regression test passed and the scoped re-review found no remaining issue.
+
+## Unified DAG graph-source refactor — 2026-10-02
+
+Implementation plan: [2026-10-02-unified-dag-scheduler.md](../docs/superpowers/plans/2026-10-02-unified-dag-scheduler.md)
+
+- [x] Add transactional graph updates, node retention, ordered ready-node queries, and generic pass-resource validation in `inox_graph`.
+- [x] Remove duplicate node/dependency storage from core's `ScheduleGraph`; preserve phase/job dependencies and wait policies.
+- [x] Recompute priority-ordered ready tasks from the graph on each task-list query; dispatch through one FIFO worker queue.
+- [x] Run focused graph/core/viewer/render tests, workspace tests, formatting, Clippy, and affected WASM checks; record exact results below.
+
+### Review
+
+- `RUSTFLAGS= cargo test --manifest-path crates/Cargo.toml -p inox_graph -p inox_core -p inox_viewer -p inox_render` passed.
+- `RUSTFLAGS= cargo fmt --manifest-path crates/Cargo.toml --all -- --check` passed.
+- `RUSTFLAGS= cargo test --workspace --manifest-path crates/Cargo.toml` passed; all 107 reported test harness summaries were `ok` with no failures.
+- `RUSTFLAGS= cargo clippy --workspace --all-targets --manifest-path crates/Cargo.toml --no-deps -- -D warnings` passed.
+- `RUSTFLAGS= cargo check --target wasm32-unknown-unknown --manifest-path crates/Cargo.toml -p inox_graph -p inox_core -p inox_render -p inox_viewer` passed. It reported existing target-specific unused-variable/import warnings in `pathtracing_common.rs` and `viewer.rs`.
+- Final review found duplicate system dependency IDs could become duplicate graph edges and strand the active frame. `PhaseWithSystems` now deduplicates IDs while preserving declaration order; the new regression failed before the fix and passes afterward. The reviewer confirmed the finding is closed with no remaining actionable issues.
+- After the review fix, `RUSTFLAGS= cargo test --manifest-path crates/Cargo.toml -p inox_core`, `RUSTFLAGS= cargo test --workspace --manifest-path crates/Cargo.toml --quiet`, formatting, workspace Clippy, and the affected WASM check all passed.
+
+## Scheduler performance parity — 2026-10-02
+
+Continuation checkpoint: [scheduler-performance-handoff.md](scheduler-performance-handoff.md).
+
+- [x] Add regressions for combined graph retention, stable indexed readiness, and ready-snapshot revision invalidation.
+- [x] Optimize graph validation and frame cleanup without changing graph ordering or error semantics.
+- [x] Cache dispatch readiness results and reuse candidate buffers while state is unchanged.
+- [x] Reduce common graph/scheduler lookup and allocation work; batch inline graph completions.
+- [x] Lazily track edge-free dispatcher jobs and materialize graph nodes transactionally when a dependency references them.
+- [x] Cache a validated per-phase system task-list snapshot; batch dependent graph jobs and use phase counters for independent systems.
+- [x] Cover detached materialization/completion/frame expiry, transactional batch rollback, snapshot refresh, phase wait policies, and inline/worker dependency order.
+- [x] Compare release benchmarks with baseline `e7e1c12` using the same harness, lockfile, target, and toolchain.
+- [x] Distinguish panicking jobs from explicit drop/cancellation; return a typed scheduler failure without releasing dependents or hanging phase waiters.
+- [x] Keep independent phase jobs staged when submitted inside an open outer batch.
+- [x] Serialize independent fast-path admission with graph publication and buffered worker failures.
+- [x] Make single and batch job-handle allocation checked and non-wrapping.
+- [x] Restore declaration-order per-edge pass/resource validation precedence.
+- [x] Re-run paired release benchmarks after review fixes and record ratios. Pre-batching 2,000-job submissions were inconclusive; after completion batching, the current implementation beat baseline in all three pairs, as recorded below.
+- [x] Re-run full workspace tests, formatting, strict Clippy, and affected WebAssembly checks after review fixes.
+
+### Review
+
+Before the latest review follow-ups, a paired high-sample release run measured baseline `e7e1c12` at 144 ns/job for 2,000 independent submissions, 120,267 ns/frame for 64 inline systems, and 205,956 ns/frame with workers. The optimized worktree measured 116 ns/job, 37,701 ns/frame inline, and 89,190 ns/frame with workers (19%, 69%, and 57% lower respectively). A later loaded-machine pair measured submission at 175 ns current vs. 161 ns baseline, so submission is not consistently faster. Timing varies with machine load; these were not final post-review-fix numbers. Job-completion output measures time until the benchmark closure increments its counter, not full graph-completion retirement. Full workspace tests, strict Clippy, formatting, and affected WASM checks passed before the remaining review fixes; the WASM check retained existing graphics/viewer warnings.
+
+Post-review verification — 2026-10-07: workspace tests, formatting, strict Clippy, and affected WASM checks passed. The WASM check retained only the existing target-specific unused-variable/import warnings in graphics and viewer.
+
+Pre-completion-batching benchmark results use three paired release runs of `crates/core/examples/scheduler_perf.rs`, Cargo 1.98.1 / rustc 1.98.1, Windows MSVC, and the same 388 resolved package versions in both trees. The baseline lock was normalized for its manifest; package names, sources, and versions matched the current ignored `crates/Cargo.lock`. The harness uses 31 job samples and 9 frame samples of 500 measured frames.
+
+| Metric (median across three pairs) | Baseline `e7e1c12` | Current | Change |
+|---|---:|---:|---:|
+| 2,000 job submissions (ns/job) | 212 | 186 | 12.3% lower |
+| 64 systems, inline (ns/frame) | 129,897 | 65,426 | 49.6% lower |
+| 64 systems, workers (ns/frame) | 139,141 | 129,495 | 7.0% lower |
+| 2,000 job completion (ns/job) | 848 | 2,331 | 2.75x slower |
+
+Submission was faster in one of the three paired runs and slower in the other two; machine-load variation means parity is not established. The completion metric stops when the job closure increments the benchmark counter and excludes full graph-retirement bookkeeping.
+
+A temporary 21-sample, 200,000-job synchronous microbenchmark measured baseline-style direct `Job::execute` at 197 ns/job and current at 199 ns/job, ruling out `catch_unwind` alone as the main cause. The regression is in the worker path: per-job `CompletionBuffer` mutex pushes plus idle-worker `dispatch_ready()` completion drains contend with the state lock used by submissions. This is the leading explanation; the split between buffer traffic and idle-drain contention was not isolated.
+
+## Idle-dispatch fast path — 2026-10-07
+
+- [x] Add opt-in counters for idle-dispatch attempts, no-waiter polls, fast skips, state-lock entries, completion records drained, and completion-buffer high-water.
+- [x] Record pre-change idle-dispatch counters and release benchmark results.
+- [x] Add regressions for idle no-waiter skipping, deferred completion satisfying a later dependency, phase/failure draining, and the bounded-buffer flush.
+- [x] Skip graph-state locking on idle polls with no graph waiters; defer a bounded number of completion records and force a drain at the per-buffer threshold.
+- [x] Compare instrumented counters and paired uninstrumented release benchmarks; record measured ratios and variance.
+- [x] Re-run workspace tests, formatting, strict Clippy, and affected WASM checks.
+
+Instrumented 2,000-job completion workload (9 samples): before, idle dispatch made 15,184 calls and state-lock entries, all with zero graph waiters, and drained 17,998 records from idle; after, 11,536 calls produced 11,498 fast skips, 38 state-lock entries, zero idle drains, 12,222 total records drained, a 256-record high-water, and 20 cap-triggered flushes. The skip rate was 99.7%; idle-path lock entries fell 99.75%.
+
+Uninstrumented paired release results after the fast path (medians across 3 pairs): completion 1,436 ns/job baseline vs. 1,896 current (32.1% slower); 2,000 submissions 256 vs. 312 ns/job (21.9% slower); 64-system inline 172,976 vs. 77,836 ns/frame (55.0% lower); 64-system workers 197,954 vs. 150,621 ns/frame (23.9% lower). Timing remains load-sensitive; the idle-dispatch overhead is removed, but completion parity is still unresolved.
+
+## Completion-buffer batching — 2026-10-07
+
+- [x] Add benchmark instrumentation for completion-buffer push batches, records per batch, and batch-size high-water.
+- [x] Add a regression proving worker completions are batched rather than mutex-pushed one at a time.
+- [x] Batch records in worker-local vectors; flush immediately for graph waiters, phase readiness, panic, and the 32-record limit, plus after 10 ms of sustained worker idleness.
+- [x] Preserve the 256-record per-worker completion-buffer cap and deferred-dependency semantics.
+- [x] Compare instrumented metrics and paired uninstrumented release benchmarks before/after batching.
+- [x] Re-run core/workspace tests, formatting, strict Clippy, and affected WASM checks.
+
+Instrumented 2,000-job completion workload (9 samples): after a 10 ms sustained-idle threshold, 544 completion-buffer lock acquisitions pushed 17,377 records in 544 batches (31.9 records/batch); max batch 32, shared-buffer high-water 256, and 18 cap-triggered drains. The idle fast-skip rate was 99.7% (11,171 / 11,210 polls). An immediate first-empty-poll flush fragmented this workload into 8,995 batches for 17,975 records, so partial batches now flush only after sustained idle; graph waiters, phase readiness, panics, and the batch limit still trigger immediate flushing. The bounded-buffer, batching, and idle-flush regressions pass.
+
+Three paired, uninstrumented release runs used the same `scheduler_perf.rs`, Cargo 1.98.1 / rustc 1.98.1 (`x86_64-pc-windows-msvc`), and byte-identical lockfiles (SHA-256 `75378b5a7f37e14d7dcc1374d0ff9e3d161f54d5d4ae1415e415ab0faa0464b7`). The baseline was `e7e1c12`.
+
+| Metric (median across three pairs) | Baseline | Current | Change |
+|---|---:|---:|---:|
+| 2,000 job submissions (ns/job) | 209 | 166 | 20.6% lower |
+| 2,000 job completion (ns/job) | 1,050 | 932 | 11.2% lower |
+| 64 systems inline (ns/frame) | 127,799 | 60,805 | 52.4% lower |
+| 64 systems with workers (ns/frame) | 168,608 | 120,173 | 28.7% lower |
+
+Current 2,000-job submissions were faster in all three pairs; completion was faster in two of three. All 64-system frame measurements were faster in each pair. These paired results close the previous submission-parity gap for this harness and workload. The completion timer ends when the closure increments its counter and does not cover full graph-retirement bookkeeping. The baseline harness emitted four `unexpected_cfg` warnings because its manifest predates the instrumentation feature; benchmark execution was uninstrumented.
+
+Final verification passed: instrumented core tests (21), full workspace tests, formatting, strict workspace Clippy, and the affected WASM check. WASM retains existing unused-variable/import warnings in graphics and viewer. No commit was created.
+
+## Final diff review follow-up — 2026-10-07
+
+- [x] Cancel a pending system addition when removed before its first phase run; call `uninit` only after initialization.
+- [x] Drain excluded-priority phase jobs inline when no worker threads are active, including jobs left after the last waited job.
+- [x] Add regressions for pending-system removal, all-excluded inline work, and excluded work after the last waited job.
+- [x] Run core tests, full workspace tests, formatting, strict Clippy, affected WASM check, and whitespace validation.
+
+Review follow-up verification passed: `test_scheduler` (15 tests), `inox_core` tests, full workspace tests, workspace formatting, strict Clippy, affected WASM check, and `git diff --check`. The WASM check retains existing graphics/viewer warnings. No commit was created.
+
+## Native viewer scheduler thread-affinity regression — 2026-10-07
+
+- [x] Add and observe a failing regression proving a main-thread-affine phase system runs on its caller thread with workers active.
+- [x] Add opt-in `System::requires_main_thread`; run a sole independent main-thread-affine task inline while preserving DAG dispatch for all other systems.
+- [x] Mark `WindowSystem` as main-thread-affine and verify nested phase jobs plus selected-priority waiting.
+- [x] Run the workspace tests, formatting, strict Clippy, affected WASM checks, and native viewer smoke.
+
+### Review
+
+The regression failed before the scheduler change (`ThreadId(5)` versus caller `ThreadId(2)`). An initial broad singleton-inline experiment caused `independent_system_batch_obeys_selected_priority_wait_policy` to time out because it synchronously blocked on excluded work; that approach was replaced with opt-in affinity, and the priority-policy regression passes.
+
+- `RUSTFLAGS= cargo test --manifest-path ./crates/Cargo.toml -p inox_core`: passed (17 unit, 17 job-graph, 9 schedule-graph, and 17 scheduler tests).
+- `RUSTFLAGS= cargo test --manifest-path ./crates/Cargo.toml -p inox_viewer --test test_pass_order`: passed (13 tests).
+- `RUSTFLAGS= cargo test --workspace --manifest-path ./crates/Cargo.toml --quiet`: all reported test harnesses passed; one test was ignored.
+- `RUSTFLAGS= cargo fmt --manifest-path ./crates/Cargo.toml --all -- --check`: passed.
+- `RUSTFLAGS= cargo clippy --workspace --all-targets --manifest-path ./crates/Cargo.toml --no-deps -- -D warnings`: passed.
+- `RUSTFLAGS= cargo check --target wasm32-unknown-unknown --manifest-path ./crates/Cargo.toml -p inox_graph -p inox_core -p inox_render -p inox_viewer`: passed with existing target-specific warnings in graphics/viewer.
+- Native debug viewer smoke reached `INOX_NATIVE_VIEWER_STARTUP_OK`, graph order 63, complete/no-overflow queue headers, and `INOX_NATIVE_CORNELL_IMAGE_PASS` with finite coverage `0.997`. It reached the completed-frame diagnostics; no UI screenshot or close-button interaction was used.
+
+## Native UI text and scaled output reconstruction — 2026-10-16
+
+- [x] Reproduce the 1920x1200 partial-render failure and add a failing queue-capacity regression.
+- [x] Preserve the discrete-native queue budget through 1920x1200 while retaining the conservative fallback above that extent. The focused regression failed at 699,050 entries versus 2,304,000 requested, then passed after the threshold change; all 46 `test_wavefront_transport` tests pass.
+- [x] Add explicit render/output extents, strides, pixel counts, and scale persistence through resize/surface recovery; invalidate history on scale, resize, and same-rounded-extent changes.
+- [x] Wire the existing Viewer Render Scale control to the scaled dimension lifecycle while preserving output-space camera projection.
+- [x] Assign scene, visibility, depth, Hi-Z, and denoising targets to render resolution; retain frame history and upscaled/presentation targets at output resolution.
+- [x] Convert active wavefront surface sampling to render-space visibility/depth coordinates and unproject the sampled render-pixel center through the output-space camera projection.
+- [x] Keep bilinear render-to-output reconstruction with edge clamping; verify odd output extents and exact scale-1 identity in headless GPU coverage.
+- [x] Enable egui's bundled default fonts and add headless GPU coverage through both the managed texture upload path and production `UIPass`, checking visible glyph placement.
+- [x] Run focused UI/render/graphics/viewer tests, workspace tests, formatting, strict Clippy, WASM checks, and a native release build.
+- [x] Visual captures are complete under the fixed-source output-fit design, which superseded the removed Render Scale control. The 1920×1080 VSync A/B captures show the full 16:9 scene/UI; earlier 1280×720 and wide-output captures plus GPU reconstruction tests cover reduced/upscaled presentation and bars.
+
+### Review
+
+The full workspace test suite passed; focused counts were frame dimensions (17), wavefront transport (47), wavefront integration (13), viewer pass order (16), and managed-font/UIPass rendering (2). The 4x2-output/2x1-render GPU regression failed with the old rounded output-pixel unprojection and passed after unprojecting at the sampled render-pixel center. Workspace formatting and strict Clippy passed. The render/graphics/viewer/UI WASM check passed with existing target-specific unused-variable/import warnings in graphics and viewer. Native release build passed. The user regenerated PC assets afterward; the latest native G-buffer failure and remaining screenshot gap are tracked in the 2026-10-17 follow-up.
+
+### Runtime evidence
+
+At 1920x1200 before the queue fix, the primary queue overflowed (`capacity=699050`, `requested=2304000`, `dropped=1604950`) and the completed Cornell image had coverage 0.642. After extending the discrete-native threshold, the 1920x1200 smoke reported a finite completed image with coverage 0.998 after the OS client resize to 1916x1125. The prior post-fix screenshot at both extents remains to be captured.
+
+## Follow-up: output-fit render cap and native startup stall — 2026-10-17
+
+- [x] Add cap regressions for smaller, exact-cap, oversized landscape/portrait output sizes, scale multipliers, `ReconstructionOnly`, and direct `set_frame_dimensions`; update the 3820×2117 expectation. Focused dimension tests passed (22); dynamic queue/dispatch tests passed (5).
+- [x] Derive the capped, aspect-preserving render extent once in `FrameDimensions`, preserve output dimensions, and revalidate direct `set_frame_dimensions` input.
+- [x] Align culling LOD/Hi-Z footprint calculations with the render-sized Hi-Z pyramid; keep the camera projection output-sized. `test_wavefront_lighting` passed (6 tests), and viewer pass-order passed (16 tests).
+- [x] Require explicit `-native_cornell_smoke` before performing synchronous Cornell staging readbacks. Viewer tests passed (2 unit, 2 config, 16 pass-order).
+- [x] Run the normal Cornell viewer without the smoke flag; it submitted/presented three traced frames, emitted complete queue/no-overflow and surface-dispatch markers, and did not enable Cornell smoke.
+- [x] Resolve the explicit Cornell smoke's empty geometry stage after regenerating PC assets. The 320×240 sample reports 8/8 active instances, 53,741/76,800 visibility/world pixels, complete/no-overflow queues, and `INOX_NATIVE_CORNELL_IMAGE_PASS` with coverage=1.000, red-green separation, and a bright ceiling.
+- [x] Confirm post-resize presentation visually. The prior partial/black capture was superseded by the fixed-source renderer follow-up: native Cornell smokes at 1280×720, 1920×1080, 2560×1440, 2560×1080, and 2260×935 passed geometry/queue/image gates, with expected side bars for the 21:9 fit. The final VSync A/B captures also show the rendered 16:9 Cornell scene at 1920×1080; see [VSync comparison](../.superpowers/sdd/2026-10-17-fixed-render-source-resolution/vsync-mode-comparison.md).
+- [x] Re-run `inox_render`'s `test_frame_dimensions` integration test; all 22 tests passed, and the historical missing-API errors do not reproduce.
+- [x] Run binarizer shader/compiler tests (5 bindings, 12 compiler) and graphics handoff/integration tests (6 bindings, 13 integration): all passed.
+- [x] Build the debug launcher and regenerate PC assets with `inox_binarizer`; it serialized `compute_culling.wgsl`, and the generated shader now contains the original-corner min/max and render-dimension expressions.
+- [x] Run the bounded explicit 320x240 native Cornell smoke after the culling NDC-bound fix. Four completed-frame samples were stable at 8/8 GPU-visible instances, meshlet-count sum 36, 53,741/76,800 nonzero visibility pixels, and 214,434/307,200 nonzero world records; queues were complete/no-overflow and dispatch passed. That earlier pre-fixed-source sample had a separate color-separation failure (`red_band=0`, `green_band=2`); subsequent fixed-source smokes passed the Cornell color/ceiling gates, as recorded below.
+- [x] Synchronize Blit to the frame target published by Finalize; ping-pong mapping, post-resize dimensions, and final presentation captures pass.
+- [x] Run full workspace tests, strict Clippy, affected render/graphics/viewer WASM check, native build, and formatting. Final workspace `cargo fmt --check` passes; WASM retains only the previously noted target-specific warnings in `pathtracing_common.rs`.
+
+## Fixed 1920×1080 source and arbitrary output — 2026-10-17
+
+Implementation plan: [2026-10-17-fixed-render-source-resolution.md](../docs/superpowers/plans/2026-10-17-fixed-render-source-resolution.md). Design: [2026-10-17-fixed-render-source-resolution-design.md](../docs/superpowers/specs/2026-10-17-fixed-render-source-resolution-design.md).
+
+- [x] Make `FrameDimensions` render extent fixed at 1920×1080 and calculate a checked centered 16:9 output fit rectangle for every surface extent. Fixed-source and fit regressions pass; broader old policy tests are being migrated.
+- [x] Remove viewer Render Scale controls/mutation and keep camera projection fixed at 16:9; retain full-surface UI sizing.
+- [x] Keep every registered active, alternate, and legacy pass/shader on the correct render or surface pixel domain and row stride; update Rust/WGSL uniform layout contracts.
+- [x] Implement weighted-footprint downsampling, exact identity output, and spatial upscaling inside the fit rectangle with black bars.
+- [x] Make Blit consume the frame target published by Finalize for the same submission, including after resize.
+- [x] Complete visual/correctness verification. Fixed-source dimensions, shader domains, GPU downscale/upscale/bars, 1×1 staged area reduction, storage-limit rejection, resize lifecycle, multi-output native smokes, and Cornell image gates are covered. Full workspace tests, strict Clippy, formatting, affected native/WASM checks, PC/Web binarization, and the final screenshots pass; VSync A/B results are in [the comparison report](../.superpowers/sdd/2026-10-17-fixed-render-source-resolution/vsync-mode-comparison.md). No commits or pushes.
+
+## Explicit VSync mode comparison — user-approved 2026-10-18
+
+- [x] Add the `-vsync` CLI override; log requested and actual present modes with capability-aware fallbacks.
+- [x] Add present-mode selection and fallback tests (7 new tests; 76 `inox_render` tests pass).
+- [x] Compare same-scene, same-quality normal viewer runs at the same 1920×1080 source/output with smoke readbacks disabled. No VSync selected `Immediate` and displayed 69 FPS / 13 ms; `-vsync` selected `Fifo` and displayed 61 FPS / 17 ms. The no-VSync run was about 13% faster; F9 CPU profiles measured mean `wgpu::get_current_texture` wait of 7.492 ms vs 11.871 ms.
+- [x] Record remaining display pacing: the previous 32 Hz Remote Display Adapter cap did not reproduce; the VSync-on run presented at about 61 FPS in this session. No rendering-quality settings changed.
+
+## Staged upscale parameter visibility — 2026-10-18
+
+- [x] Exercise production `ComputeWavefrontUpscalePass::update` for 1920×1080→1×1 and prove every stage uses its GPU-visible parameters in one frame submission.
+- [x] Upload bounded stage parameters once and encode ordered copies to the bound uniform before each dispatch; no per-stage waits or repeated CPU writes to the uniform.
+- [x] Correct the capability diagnostic to state rejection when either negotiated storage limit is exceeded.
+- [x] Valid controlled RED (0.25 vs 0.5) and GREEN (1 passed); scoped re-review addressed the production upload and diagnostic findings. Full workspace tests, focused graphics/render suites, formatting, strict Clippy, and native/WASM checks pass. The first pre-edit RED setup did not initialize its async pipeline; the corrected production-path test has controlled RED/GREEN evidence.
+
+## Wavefront multi-bounce transport correctness — user-approved 2026-10-18
+
+Implementation plan: [2026-10-18-wavefront-multibounce-correctness.md](../docs/superpowers/plans/2026-10-18-wavefront-multibounce-correctness.md). Spec: [2026-10-18-wavefront-multibounce-correctness-design.md](../docs/superpowers/specs/2026-10-18-wavefront-multibounce-correctness-design.md).
+
+- [x] Carry current hit state, not the primary G-buffer, into subsequent bounces.
+- [x] Replace the fixed `base_color * 0.05` indirect heuristic with physically justified throughput-weighted radiance and source-specific direct/indirect partitioning.
+- [x] Add production GPU regressions for bounce contribution, synthetic-light source mapping, red/green material-swapped color transfer, and primary-surface throughput; production PrimaryPass regressions cover primary albedo weighting, represented/unrepresented emitters, and coverage lifecycle.
+- [x] Compare the corrected Cornell output qualitatively to the supplied reference image. The 30-second capture shows red/green walls and a bright ceiling, but neutral surfaces remain noisy and warm/green color spill is weak; the image is still far from the reference.
+- [x] Complete the post-correction VSync A/B FPS/frame-time and F9 surface-acquisition profiles: Immediate 61 FPS/20 ms, `get_current_texture` mean 2.840 ms (n=1229); Fifo 61 FPS/16 ms, mean 11.855 ms (n=750). Both profiles span about 12–13 seconds; sample counts differ and figures are single-run observations.
+- [x] Implement the selected secondary-bounce NEE follow-up below. The latest native smoke passes finite/coverage, red-green separation, and bright-ceiling diagnostics; no screenshot was captured because Windows `CopyFromScreen` failed, and residual noise/spill is not claimed fully resolved.
+
+## Cornell image-quality iteration — user-approved 2026-10-18
+
+- [x] Add valid RED/GREEN production GPU tests for PrimaryPass/NextBounce/AO sampling with axis-aligned normals; REDs failed on NaN primary rays, collapsed XZ sampling, and missed AO occlusion.
+- [x] Replace the synthetic later-bounce color-transfer test with a default-depth-two production PrimaryPass → traversal → NextBounce → traversal → Shade red/green wall test.
+- [x] Replace the degenerate tangent bases in PrimaryPass, NextBounce, and AO visibility with a shared robust orthonormal-basis helper; guard primary sampled directions before enqueue.
+- [x] Verify GPU regressions, lighting/transport/viewer graph tests, PC/Web binarization and binding budget, workspace tests, native/WASM checks, formatting, strict Clippy, and `git diff --check`.
+- [x] Capture and assess the warmed Cornell image at unchanged defaults; preserve unrelated dirty changes and do not commit/push. The capture still shows weak spill/noise, and repeated smoke red/green separation varies; the image-quality gap remains open above.
+- [x] Run binarization, final native/WASM tests, formatting, strict Clippy, and workspace verification; preserve default path depth/denoiser and do not commit. Fresh serial verification passed after fix round 4; the default-parallel run stalled in GPU integration tests and was rerun serially.
+- [x] Complete the final scoped code review; final whole-task review found no Critical/Important findings after fix round 4. Minor deferred: production WGSL regression uses explicit test bind groups rather than constructing the Rust pass object.
+
+## Secondary-bounce NEE follow-up — 2026-10-19
+
+- [x] Add RED-first record-layout, production GPU, and graph-order regressions for first-indirect-hit direct sampling, visibility, source partition, frame serial, and alias overflow.
+- [x] Add the per-render-pixel 32-byte NEE handoff record and generate one alias-PMF-weighted diffuse sample in the first generated bounce stage.
+- [x] Extend visibility with NEE resolve and source-instance ignore; preserve indirect accumulation and primary direct/AO behavior.
+- [x] Add the secondary emitter-coverage lifecycle and rewire the production graph/order.
+- [x] Verify focused and workspace native tests, formatting, strict Clippy, WASM checks, PC/Web binarization, eight-buffer budget, and unchanged-default 1920x1080 Cornell smoke. The smoke reached the image-pass marker at target=3 with finite output, coverage=0.997, complete/no-overflow queues, red/green separation, and bright ceiling; its 120-second wrapper then timed out as intended.
+- [x] Record final test, review, and visual diagnostics; preserve existing dirty files and do not commit or push. The scoped code review and type review found no remaining actionable issues. The native smoke reached `INOX_NATIVE_CORNELL_IMAGE_PASS` at target 3 with finite output, coverage 0.997, complete/no-overflow queues, red/green separation, and a bright ceiling; the 120-second wrapper then timed out. No screenshot was captured because Windows `CopyFromScreen` returned “The handle is invalid,” so the remaining qualitative spill/noise gap is not claimed closed.
+
+## Progressive wavefront sampling controls — 2026-10-20
+
+- [x] Add RED-first contracts for ConstantData settings/layout, deterministic primary-pixel scheduling, SPP and ray-budget clamps, history invalidation, and bounded NEE sample counts.
+- [x] Implement target SPP (1–256), primary-paths-per-frame cap, secondary NEE sample count (1–4), and Preview/Reference presets through ConstantData and the Debug UI.
+- [x] Preserve one per-pixel progressive mean/count/moments; keep per-frame indirect scratch separate, retain unsampled pixels, and remove redundant Finalize history blending.
+- [x] Validate rotating schedule/no duplicates, target convergence, zero-radiance samples, epoch resets, NEE averaging/occlusion/source partition, and the eight-storage-buffer ceiling.
+- [x] Focused transport/settings/pass/binding/viewer tests, all 40 wavefront integration tests, PC/Web binarization, workspace tests, formatting, strict Clippy, and native/WASM checks passed. The unchanged-default 1920×1080 native Cornell smoke reached `INOX_NATIVE_CORNELL_IMAGE_PASS target=4` with finite output, coverage 0.997, red/green separation, a bright ceiling, and complete/no-overflow queues.
+- [x] Compare the centered 330×330 crop from the final 1920×1080-source native capture against the supplied reference; see [side-by-side comparison](../.superpowers/sdd/2026-10-17-fixed-render-source-resolution/cornell-side-by-side-2026-10-20.png). Composition and the red/green walls/light placement are broadly similar, but the crop is much noisier, neutral surfaces are cooler, and contact shadows/color spill are weaker. The Win32 PrintWindow capture may contribute to the visible grain, so this is qualitative only.
+- [ ] Measure Preview/Reference frame time and completion on the native adapter after the final Blit shader change. The desktop was locked during the latest capture attempt, so the final comparison remains pending; no hard FPS target is claimed.
+
+### Review
+
+A scoped review found and closed two history defects: per-frame indirect scratch now uses monotonic `frame_serial` when PathTrace mode freezes `frame_index`, and roulette-depth/forced-LOD changes invalidate progressive history. The reviewer found no remaining scoped issues. Browser WebGPU runtime remains unverified.
+
+## TLAS instance lifecycle — 2026-10-31
+
+- [x] Rebuild TLAS after dirty instance/transform updates and clear TLAS records when the scene becomes empty.
+- [x] Add a native regression for instance creation, movement, removal, and empty-scene cleanup.
+- [x] Run focused GPU integration tests and the native Cornell smoke.
+
+### Review
+
+The lifecycle GPU regression passed; render tests (all harnesses) and all 29 focused production wavefront integration tests passed. The release workspace build passed, and scoped correctness review found no TLAS findings. Final native smoke emitted `INOX_NATIVE_WAVEFRONT_QUEUE_NO_OVERFLOW` and showed an internal TLAS root (`start=8`, 23 nodes) spanning the Cornell scene, with multi-material first-hit traversal. The separate Cornell color diagnostic still fails red/green separation (`red_score=0.0240`, `green_score=0.0045`) and the bright-ceiling gate; visual parity is not claimed.
+
+The retried full integration suite remains 79/80: `headless_primary_reservoir_temporal_reuse_preserves_aggregate_weight` reports `0.019297535` instead of `0.07719014`. The retried workspace format check still reports unrelated formatting diffs; the TLAS implementation and regression are rustfmt-clean. Combined strict Clippy still reports `type_complexity` and `manual_is_multiple_of` in `pathtracing_common.rs` (lines 870 and 1244), outside this change. No commit or push.
+
+## Remaining wavefront failure remediation — 2026-10-31
+
+- [x] Preserve the previous reservoir aggregate weight during temporal reuse; add GPU assertions for radiance, candidate count, and aggregate weight.
+- [x] Diagnose Cornell red/green/ceiling output on G-buffer-derived surface masks; correct the metric or earliest true underlit transport stage without weakening the quality bar.
+- [x] Verify/fix the white-but-responsive native viewer presentation path against actual surface/present evidence, not only Finalize readback.
+- [ ] Format the nine reported Rust files and resolve both strict Clippy warnings.
+- [ ] Retry full integration/workspace tests, formatting, Clippy, release build, PC binarization, and the native Cornell smoke; record exact outcomes.
+
+### Task 1 Review
+
+The production GPU regression showed the expected RED (`0.019297535` vs `0.07719014`), then GREEN passed after temporal reuse reweighted the prior aggregate by the current/previous target ratio. The regression now asserts radiance, candidate count `5`, and aggregate weight `5T`; the 29 focused production tests passed and the task review found no issues. No commit was made.
+
+### Task 2 Review — AO double attenuation
+
+Direct NEE was already shadow-visible, but Composite multiplied it by an independent AO estimate. A production GPU RED test measured `[0.25, 0.5, 0.75]` instead of `[1, 2, 3]`; removing the second AO factor fixed it. Graphics tests (206) and viewer tests (27 passed, 1 ignored) pass. The unchanged 1920×1080 smoke reached `INOX_NATIVE_CORNELL_IMAGE_PASS target=4` with red/green scores `0.0909/0.0430`, ceiling luminance `0.1475` above `0.1464`, and no queue overflow. The completed target is nonwhite; actual surface presentation remains unverified. No commit or push.
+
+### Task 3 Presentation review — 2026-10-31
+
+The acquired Bgra8UnormSrgb surface was read back on the frame where per-pixel SPP reached 256; the pixels were finite, nonuniform, and nonwhite, and `queue.present` ran. The renderer presentation path is verified. No OS-composited screenshot was captured, so if the visible desktop window remains white, a screenshot is needed to localize the compositor/window issue. No commit or push.
+
+## Blit single-texel sampling correction — 2026-10-21
+
+- [x] Add a production Blit GPU regression with a 1×1 marker in a 16:9 source/output; verify its color remains at the same pixel and does not spread.
+- [x] Align fullscreen pixel-center coordinates and FXAA texel offsets; clamp samples to the source extent.
+- [x] Verify the RED/GREEN GPU test, render reconstruction test, binarizer tests, scoped Clippy, workspace formatting, and whitespace checks.
+- [x] Capture the corrected native viewer after PC shader regeneration; the Blit validation error is gone, but the image remains visibly noisy and banded.
+- [x] Complete the Reference/Bilateral capture and comparison; remaining exposure, color-spill, and shadow gaps are recorded under the Bilateral denoiser review.
+
+## Bilateral denoiser — 2026-10-22
+
+- [x] Add a production GPU regression for noisy flat regions, edge preservation, non-square row mapping, and immutable progressive history.
+- [x] Implement a 5×5 variance-/edge-aware bilateral filter that reads progressive history and writes only the display accumulator.
+- [x] Add the history read dependency to the production pass graph and keep the eight-storage-buffer budget.
+- [x] Run GPU, graph, shader-binding, formatting, strict Clippy, and binarizer checks; regenerate PC/Web assets.
+- [x] Capture the Cornell output in Reference quality with Bilateral mode enabled and compare it with the reference.
+
+### Review
+
+The RED GPU regression failed against the old pass because flat-region MSE stayed at 0.0144; the 5×5 filter then passed flat-noise reduction, edge preservation, finite output, and byte-for-byte history immutability. Validation passed: graphics integration (42), viewer pass order (19), shader bindings (7), binarizer tests (19), strict graphics/viewer Clippy, formatting, and whitespace checks. PC and Web Bilateral shaders were regenerated. The native capture used Reference (256 target SPP, NEE 4) and Bilateral mode 2 after an 8-second hold; it is smoother, but remains brighter/cooler than the reference with weak color spill and contact shadows. No per-pixel sample-count readback or commit.
+
+## Blit sRGB presentation calibration — 2026-10-22
+
+- [ ] Add production Blit GPU coverage for one sRGB transfer and the linear UNORM fallback.
+- [ ] Apply format-aware output encoding while preserving ACES tone mapping.
+- [ ] Verify GPU coverage, formatting, shader validation, and a native Cornell comparison.
+- [ ] Record remaining visual gaps; preserve unrelated changes and do not commit or push.
+
+## Bounded emissive point representatives — 2026-10-22
+
+Spec: [bounded emissive point representatives](../docs/superpowers/specs/2026-10-22-bounded-emissive-point-representatives-design.md). Plan: [implementation plan](../docs/superpowers/plans/2026-10-22-bounded-emissive-point-representatives.md).
+
+- [x] Review and approve the implementation plan before code changes.
+- [x] Replace the centroid-only emissive proxy with up to four deterministic, area-weighted points per emissive meshlet; preserve total intensity and existing GPU/reservoir layouts.
+- [x] Keep punctual-light priority and allocate remaining alias capacity one-per-emitter, then round-robin extras.
+- [x] Verify packed positions, source-instance markers, power conservation, capacity behavior, fallback, and partial-blocker NEE response.
+- [x] Preserve reservoir reuse for stable transform updates and invalidate stale IDs after mesh-layout changes.
+- [x] Remove all six strict Clippy findings across the render/graphics test targets without changing test behavior.
+- [x] Configure Reference settings only for explicit native smoke (256 SPP, NEE 4, 8 bounces); ordinary viewer startup remains unchanged.
+- [x] Cache representative positions across repeated active-pass packing; verify cache hits (including candidates with no assigned alias slot) and geometry/transform invalidation.
+- [x] Add centroid-blocked and object-destruction coverage; prevent adapter-less quality tests from reporting success without assertions.
+- [x] Run full workspace/portable checks and the Reference-quality Cornell smoke; record the unresolved red/green image gap. Workspace tests and affected WASM checks passed; the Reference smoke used 256 SPP/NEE 4/eight bounces, reached finite full coverage and a bright ceiling, but failed red/green separation.
+- [x] Record final implementation review and test results; do not commit or push unless requested. The scoped cache review found no actionable issues; no commit or push was made.
+
+## Cornell Reference color-separation follow-up — 2026-10-23
+
+- [ ] Add RED-first tests for mapping visible G-buffer material IDs to packed base colors and for applying the existing spatial red/green metric to accumulator records.
+- [ ] Extend only the opt-in native Cornell diagnostics to report actual packed material colors and red/green contrast at direct, indirect, and completed-final stages.
+- [ ] Run the 1920×1080 Reference smoke and identify the earliest stage where color contrast falls below the unchanged threshold.
+- [ ] Add a production-path regression at the confirmed failing boundary and apply the minimal fix; preserve scene inputs, exposure, Reference quality, and thresholds.
+- [ ] Run focused graphics/viewer/render tests, workspace tests, strict Clippy, formatting, affected WASM checks, and the full-size smoke; record the outcome without committing or pushing.
+
+## Wavefront reference BSDF and per-bounce NEE — 2026-10-23
+
+Implementation plan: [wavefront reference NEE implementation plan](../docs/superpowers/plans/2026-10-23-wavefront-reference-nee.md). Design: [wavefront reference NEE design](../docs/superpowers/specs/2026-10-23-wavefront-reference-nee-design.md).
+
+Reservoir reuse plan: [two-pass temporal/spatial reservoir reuse](../docs/superpowers/plans/2026-10-25-wavefront-reservoir-reuse.md).
+
+- [x] Add production GPU regressions for material-aware primary sampling, BSDF-weighted reservoir candidates, full-BSDF NEE at later and terminal hits, and corrected lobe/PDF contracts.
+- [x] Share the material/Fresnel/GGX BSDF evaluator and sampler across primary, reservoir, continuation, and NEE shader stages.
+- [x] Add a reusable per-bounce NEE resolver and order all eight instances with the existing bounce graph while keeping one per-pixel handoff.
+- [x] Preserve emitter ownership and combine all path radiance before one temporal-history update per successfully queued primary sample.
+- [x] Count validated rejected/zero-throughput primary BSDF draws as zero-radiance film samples; keep invalid inputs and queue overflow uncounted.
+- [ ] Scope the native Cornell SPP gate to G-buffer-covered pixels; empty/background pixels do not block final image readback, while active stale/zero-sample pixels do.
+- [ ] Run focused GPU/graph/binding tests, workspace and platform checks, PC/Web binarization, and unchanged-quality Cornell image comparison; preserve unrelated changes and do not commit/push.
+- [x] Fix the primary reservoir's selected-target normalization; the four-equal-light GPU regression failed at 0.07719 vs. the expected 0.30876, then passed after the fix.
+- [x] Preserve packed G-buffer normal bits with bitcasts across Surface, Primary, DirectCandidates, and Visibility; GPU round-trip and causal wavefront regressions pass.
+- [x] Verify red/green wall NEE survives indirect accumulation, Composite, and temporal film history in a production-shader GPU fixture.
+- [ ] Remaining: the unchanged-quality 1920x1080 native Cornell smoke still fails red/green separation and bright-ceiling gates after 256 SPP; investigate the scene-specific light/NEE estimator before claiming visual parity.
+
+### Review — 2026-10-25
+
+The focused graphics integration and transport suites pass (73 and 62 tests). PC and Web binarization both completed. The native Cornell run reached 256 SPP with complete, overflow-free queues, but the final image diagnostic remains `red_band=1`, `green_band=2`, `red_score=0.0169`, `green_score=0.0033`, `bright_ceiling=false`; visual completion is not claimed.
+
+
+## Residual wavefront cleanup — 2026-10-31
+
+- [x] Fix the two requested strict-Clippy findings in `pathtracing_common.rs` and format the nine reported Rust files.
+- [x] Replace fixed-size readback `chunks_exact(4)` with `as_chunks::<4>().0` after strict Clippy identified the presentation-path lint.
+- [x] Resolve the six strict-Clippy findings in the modified graphics test files without changing seed values, allocation sizes, fixture values, or test behavior.
+- [x] Verify strict render/graphics Clippy and workspace formatting; both exited 0. Scoped review of each fix round found all findings addressed and no new breakage.
+- [x] Run Task 5 integration/workspace tests, PC shader regeneration, release build, and unchanged-quality native Cornell smoke.
+
+### Review
+
+Task 4 strict Clippy and workspace formatting pass, and both fix rounds were reviewed clean. Task 5 tests passed (inox_render 91, wavefront integration 81, workspace with two ignored tests); PC binarization and workspace release build passed. Native smoke completed 256 SPP at NEE 4/eight bounces with complete/no-overflow queues, valid surface masks, red/green separation, bright ceiling, nonwhite surface readback, and a truthful present marker. DPI-aware desktop capture showed the Cornell scene in the viewer, not a white render; the previous symptom was not reproduced in this run. Viewer was stopped after the diagnostic markers; no commit or push was made.
+
+Final whole-branch review found no Critical, Important, or Minor code issues and marked the branch ready to merge. Two non-blocking auditability observations remain: the PC binarizer report lacks a generated-shader inventory, and the screenshot is referenced by path rather than embedded in the report.
+
+
+## Final branch review fix wave — 2026-10-31
+
+- [x] Align the PC shader profile with runtime scalar texture bindings; cover all eight atlas slots and negotiated bind-group limits. Scoped runtime `BindingData` test now validates group 2 bindings 0–8.
+- [ ] Build a real capability-driven low-storage path for 4/6/8 storage buffers per stage; every enabled Finalize path must have a valid accumulator producer.
+- [ ] Keep mixed-phase main-thread-affine systems on the caller thread while preserving DAG ordering and worker parallelism.
+- [ ] Align WGSL packed-scene header size to the Rust 52-word contract and add a regression.
+- [ ] Reconcile Clippy/build/smoke report details and include the generated PC shader inventory plus screenshot reference.
+- [ ] Run RED/GREEN tests, workspace checks, PC binarization, release build, native smoke, and a scoped re-review.
+
+### Review
+
+Pending implementation and verification. Preserve the existing 256-SPP, NEE-4, eight-bounce Cornell quality gates and do not commit or push.
+
+## Active continuation — Cornell transport and final review fixes (2026-11-01)
+
+Plan: [Cornell color transport and final review fix wave](../docs/superpowers/plans/2026-11-01-cornell-wall-cube-color-transport.md). SDD ledger: [progress](../.superpowers/sdd/2026-11-01-cornell-wall-cube-color-transport/progress.md).
+
+- [x] Retry the debug eight-instance TLAS integration test; it passes 1/1 without changing `inox_core`.
+- [x] Fix the reproduced release build error in `compute_wavefront_low_storage.rs` with the minimal `ResourceTrait` import; fresh debug and release retries pass.
+- [x] Add deterministic production Primary→Traversal→NextBounce/NEE regressions from loaded short/tall-box G-buffer samples to dynamically mapped green/red walls, including film history.
+- [ ] Resolve the Cornell receiver color-transfer defect without changing scene, camera, sample settings, exposure, denoiser, or thresholds.
+- [ ] Complete the pending PC scalar-binding, low-storage fallback, scheduler affinity, and packed-header review fixes through the SDD task/review loop.
+- [ ] Update the verification reports and run workspace, platform, binarization, strict-Clippy, and unchanged-quality native checks. Do not commit or push.
+
+
+## Native SPP follow-up — 2026-11-01
+
+- [x] Reproduce under-target sample progress and add a production surface regression for degenerate normals.
+- [x] Count validated rejected primary samples exactly once while leaving invalid inputs and queue overflow uncounted.
+- [x] Extend the bounded smoke wait window based on observed sample-progress tail; keep target SPP and image gates unchanged.
+- [x] Rerun full wavefront integration, clean-target workspace tests, strict Clippy/format, PC binarization, release build, and final native Cornell smoke.
+- [ ] Review the complete follow-up diff and close the final-fix report.
+
+### Review
+
+The final 512-attempt smoke passed at frame 493: all 1,086,669 active pixels reached 256 SPP; queue headers were complete/no-overflow; the Cornell surface-mask gate passed red/green and ceiling checks; surface readback was finite, nonuniform, and nonwhite; presentation was verified. The viewer was stopped after the markers. Earlier 288-attempt failures remain documented as history; no quality threshold changed. Details are in the final-fix and SPP reports.

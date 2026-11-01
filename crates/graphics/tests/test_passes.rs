@@ -1,25 +1,31 @@
+use std::path::PathBuf;
+
 use inox_render::{
     WAVEFRONT_ACCUMULATION_RECORD_STRIDE_WORDS, WAVEFRONT_AO_RECORD_STRIDE_WORDS,
     WAVEFRONT_DISPATCH_ARGS_STRIDE_WORDS, WAVEFRONT_HIT_RECORD_STRIDE_WORDS,
     WAVEFRONT_QUEUE_HEADER_STRIDE_WORDS, WAVEFRONT_RAY_QUEUE_RECORD_STRIDE_WORDS,
-    WAVEFRONT_RESERVOIR_RECORD_STRIDE_WORDS, WAVEFRONT_TRANSPARENT_HIT_RECORD_STRIDE_WORDS,
+    WAVEFRONT_RECORD_VERSION, WAVEFRONT_RESERVOIR_RECORD_STRIDE_WORDS,
+    WAVEFRONT_TRANSPARENT_HIT_RECORD_STRIDE_WORDS,
 };
 
 use inox_graphics::{
     dispatch_workgroups_for, queue_capacity_for_resolution, wavefront_bounce_stage,
     AccumulationRecord, AoRecord, DispatchArgs, HitRecord, RayQueue, RayQueueRecord,
-    ReservoirRecord, TransparentHitRecord, BLIT_PASS_NAME, COMPUTE_WAVEFRONT_COMPOSITE_NAME,
-    COMPUTE_WAVEFRONT_DIRECT_CANDIDATES_NAME, COMPUTE_WAVEFRONT_DISPATCH_NAME,
+    ReservoirRecord, SecondaryNeeRecord, TransparentHitRecord, BLIT_PASS_NAME,
+    COMPUTE_WAVEFRONT_COMPOSITE_NAME, COMPUTE_WAVEFRONT_DIRECT_CANDIDATES_NAME,
+    COMPUTE_WAVEFRONT_DISPATCH_NAME, COMPUTE_WAVEFRONT_NEE_RESOLVE_NAME,
     COMPUTE_WAVEFRONT_PRIMARY_NAME, COMPUTE_WAVEFRONT_SHADE_NAME, COMPUTE_WAVEFRONT_TRAVERSAL_NAME,
     CULLING_PASS_NAME, DEPTH_FIRST_PASS_NAME, DEPTH_PYRAMID_PASS_NAME, WAVEFRONT_AO_ID,
-    WAVEFRONT_DIRECT_ACCUMULATOR_ID, WAVEFRONT_DISPATCH_ARGS_ID, WAVEFRONT_FINAL_ACCUMULATOR_ID,
-    WAVEFRONT_HIT_DISPATCH_ARGS_ID, WAVEFRONT_HIT_HEADER_ID, WAVEFRONT_HIT_QUEUE_ID,
-    WAVEFRONT_INDIRECT_ACCUMULATOR_ID, WAVEFRONT_NEXT2_DISPATCH_ARGS_ID, WAVEFRONT_NEXT2_HEADER_ID,
-    WAVEFRONT_NEXT2_QUEUE_ID, WAVEFRONT_NEXT3_DISPATCH_ARGS_ID, WAVEFRONT_NEXT3_HEADER_ID,
-    WAVEFRONT_NEXT3_QUEUE_ID, WAVEFRONT_NEXT_DISPATCH_ARGS_ID, WAVEFRONT_NEXT_HEADER_ID,
-    WAVEFRONT_NEXT_QUEUE_ID, WAVEFRONT_PRIMARY_HEADER_ID, WAVEFRONT_PRIMARY_QUEUE_ID,
-    WAVEFRONT_RESERVOIR_ID, WAVEFRONT_SCENE_ID, WAVEFRONT_TRANSPARENT_HEADER_ID,
-    WAVEFRONT_TRANSPARENT_QUEUE_ID, WAVEFRONT_UPSCALED_ACCUMULATOR_ID,
+    WAVEFRONT_BOUNCE_DIAGNOSTICS_ID, WAVEFRONT_DIRECT_ACCUMULATOR_ID, WAVEFRONT_DISPATCH_ARGS_ID,
+    WAVEFRONT_FINAL_ACCUMULATOR_ID, WAVEFRONT_HIT_DISPATCH_ARGS_ID, WAVEFRONT_HIT_HEADER_ID,
+    WAVEFRONT_HIT_QUEUE_ID, WAVEFRONT_INDIRECT_ACCUMULATOR_ID, WAVEFRONT_NEXT2_DISPATCH_ARGS_ID,
+    WAVEFRONT_NEXT2_HEADER_ID, WAVEFRONT_NEXT2_QUEUE_ID, WAVEFRONT_NEXT3_DISPATCH_ARGS_ID,
+    WAVEFRONT_NEXT3_HEADER_ID, WAVEFRONT_NEXT3_QUEUE_ID, WAVEFRONT_NEXT_DISPATCH_ARGS_ID,
+    WAVEFRONT_NEXT_HEADER_ID, WAVEFRONT_NEXT_QUEUE_ID, WAVEFRONT_PRIMARY_HEADER_ID,
+    WAVEFRONT_PRIMARY_QUEUE_ID, WAVEFRONT_RESERVOIR_ID, WAVEFRONT_SCENE_ID,
+    WAVEFRONT_SECONDARY_NEE_ID, WAVEFRONT_SECONDARY_NEE_RECORD_STRIDE_WORDS,
+    WAVEFRONT_TRANSPARENT_HEADER_ID, WAVEFRONT_TRANSPARENT_QUEUE_ID,
+    WAVEFRONT_UPSCALED_ACCUMULATOR_ID,
 };
 
 #[test]
@@ -74,6 +80,33 @@ fn surface_retries_initialization_after_transient_invalid_scene() {
 }
 
 #[test]
+fn low_storage_pass_types_are_defined_in_distinct_source_modules() {
+    let passes_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/passes");
+    let surface_source_path = passes_dir.join("compute_wavefront_low_storage_surface.rs");
+    let path_source_path = passes_dir.join("compute_wavefront_low_storage_path.rs");
+
+    assert!(
+        surface_source_path.is_file(),
+        "low-storage surface pass should have its own source module"
+    );
+    assert!(
+        path_source_path.is_file(),
+        "low-storage path pass should have its own source module"
+    );
+
+    let surface_source = std::fs::read_to_string(surface_source_path).unwrap();
+    let path_source = std::fs::read_to_string(path_source_path).unwrap();
+    let modules = include_str!("../src/passes/mod.rs");
+
+    assert!(surface_source.contains("pub struct ComputeWavefrontLowStorageSurfacePass"));
+    assert!(!surface_source.contains("pub struct ComputeWavefrontLowStoragePathPass"));
+    assert!(path_source.contains("pub struct ComputeWavefrontLowStoragePathPass"));
+    assert!(!path_source.contains("pub struct ComputeWavefrontLowStorageSurfacePass"));
+    assert!(modules.contains("pub mod compute_wavefront_low_storage_surface;"));
+    assert!(modules.contains("pub mod compute_wavefront_low_storage_path;"));
+}
+
+#[test]
 fn exposes_stable_render_pass_names() {
     assert_eq!(BLIT_PASS_NAME, "BlitPass");
     assert_eq!(CULLING_PASS_NAME, "CullingPass");
@@ -92,6 +125,10 @@ fn exposes_stable_render_pass_names() {
         "ComputeWavefrontTraversalPass"
     );
     assert_eq!(COMPUTE_WAVEFRONT_SHADE_NAME, "ComputeWavefrontShadePass");
+    assert_eq!(
+        COMPUTE_WAVEFRONT_NEE_RESOLVE_NAME,
+        "ComputeWavefrontNeeResolvePass"
+    );
     assert_eq!(
         COMPUTE_WAVEFRONT_DIRECT_CANDIDATES_NAME,
         "ComputeWavefrontDirectCandidatesPass"
@@ -125,6 +162,8 @@ fn wavefront_resource_ids_are_pairwise_unique() {
         ("next3 dispatch", WAVEFRONT_NEXT3_DISPATCH_ARGS_ID),
         ("primary queue", WAVEFRONT_PRIMARY_QUEUE_ID),
         ("primary header", WAVEFRONT_PRIMARY_HEADER_ID),
+        ("secondary NEE record", WAVEFRONT_SECONDARY_NEE_ID),
+        ("bounce diagnostics", WAVEFRONT_BOUNCE_DIAGNOSTICS_ID),
         ("scene", WAVEFRONT_SCENE_ID),
         ("transparent queue", WAVEFRONT_TRANSPARENT_QUEUE_ID),
         ("transparent header", WAVEFRONT_TRANSPARENT_HEADER_ID),
@@ -155,9 +194,52 @@ fn generated_bounce_names_preserve_constructor_names() {
 }
 
 #[test]
+fn secondary_nee_record_contract_is_declared_in_rust_and_wgsl() {
+    let common = include_str!("../src/passes/pathtracing_common.rs");
+    let records = include_str!("../../../data_raw/shaders/wgsl/wavefront_records.inc");
+    assert!(common.contains("pub struct SecondaryNeeRecord"));
+    assert!(records.contains("struct WavefrontSecondaryNee"));
+    assert!(records.contains("WAVEFRONT_SECONDARY_NEE_RECORD_STRIDE_WORDS: u32 = 8u"));
+    let secondary_record = records
+        .split("struct WavefrontSecondaryNee {")
+        .nth(1)
+        .unwrap()
+        .split("};")
+        .next()
+        .unwrap();
+    let fields = secondary_record
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fields,
+        [
+            "origin: vec3<f32>,",
+            "normal_packed: u32,",
+            "path_throughput: vec3<f32>,",
+            "frame_token: u32,",
+        ]
+    );
+}
+
+#[test]
 fn wavefront_records_have_storage_buffer_safe_layouts() {
+    assert_eq!(std::mem::size_of::<SecondaryNeeRecord>(), 32);
+    assert_eq!(std::mem::align_of::<SecondaryNeeRecord>(), 4);
+    assert_eq!(std::mem::offset_of!(SecondaryNeeRecord, origin), 0);
+    assert_eq!(std::mem::offset_of!(SecondaryNeeRecord, normal_packed), 12);
+    assert_eq!(
+        std::mem::offset_of!(SecondaryNeeRecord, path_throughput),
+        16
+    );
+    assert_eq!(std::mem::offset_of!(SecondaryNeeRecord, frame_token), 28);
+    assert_eq!(WAVEFRONT_SECONDARY_NEE_RECORD_STRIDE_WORDS * 4, 32);
     assert_eq!(std::mem::size_of::<RayQueueRecord>(), 64);
     assert_eq!(std::mem::size_of::<HitRecord>(), 32);
+    assert_eq!(std::mem::offset_of!(HitRecord, meshlet_index), 28);
+    assert_eq!(WAVEFRONT_HIT_RECORD_STRIDE_WORDS, 8);
+    assert_eq!(WAVEFRONT_RECORD_VERSION, 2);
     assert_eq!(std::mem::size_of::<AccumulationRecord>(), 32);
     assert_eq!(std::mem::size_of::<ReservoirRecord>(), 32);
     assert_eq!(std::mem::size_of::<AoRecord>(), 16);
@@ -178,6 +260,13 @@ fn wavefront_records_have_storage_buffer_safe_layouts() {
     assert_eq!(std::mem::offset_of!(AoRecord, sample_count), 8);
     assert_eq!(std::mem::offset_of!(TransparentHitRecord, color), 16);
     assert_eq!(std::mem::offset_of!(DispatchArgs, z), 8);
+    let records = include_str!("../../../data_raw/shaders/wgsl/wavefront_records.inc");
+    let common = include_str!("../../../data_raw/shaders/wgsl/common.inc");
+    let traversal = include_str!("../../../data_raw/shaders/wgsl/compute_wavefront_traversal.wgsl");
+    assert!(records.contains("struct WavefrontHit {"));
+    assert!(records.contains("meshlet_index: u32,"));
+    assert!(common.contains("const WAVEFRONT_RECORD_VERSION: u32 = 2u;"));
+    assert!(traversal.contains("best.meshlet_index = mesh.meshlets_offset + u32(node.reference);"));
     assert_eq!(WAVEFRONT_RAY_QUEUE_RECORD_STRIDE_WORDS * 4, 64);
     assert_eq!(WAVEFRONT_HIT_RECORD_STRIDE_WORDS * 4, 32);
     assert_eq!(WAVEFRONT_ACCUMULATION_RECORD_STRIDE_WORDS * 4, 32);
@@ -278,15 +367,28 @@ fn depth_pyramid_shader_clamps_rectangular_tail_reads() {
 }
 
 #[test]
-fn task8_wavefront_passes_keep_queue_work_on_compute_and_clear_indirect_history() {
+fn wavefront_compute_passes_use_lazy_indirect_history() {
     let shade = include_str!("../src/passes/compute_wavefront_shade.rs");
     let composite = include_str!("../src/passes/compute_wavefront_composite.rs");
     let denoise = include_str!("../src/passes/compute_wavefront_denoise.rs");
+    let shade_shader = include_str!("../../../data_raw/shaders/wgsl/compute_wavefront_shade.wgsl");
+    let accumulation_shader =
+        include_str!("../../../data_raw/shaders/wgsl/wavefront_accumulation.inc");
+    let composite_shader =
+        include_str!("../../../data_raw/shaders/wgsl/compute_wavefront_composite.wgsl");
     assert!(shade.contains("ComputePassData"));
     assert!(composite.contains("ComputePassData"));
     assert!(denoise.contains("ComputePassData"));
-    assert!(shade.contains("accumulator.fill(AccumulationRecord::default())"));
-    assert!(shade.contains("render_context.update_buffer(&mut *accumulator)"));
+    assert!(!shade.contains("render_context.update_buffer(&mut *accumulator)"));
+    assert!(shade_shader.contains("#import \"wavefront_accumulation.inc\""));
+    assert!(
+        accumulation_shader.contains("accumulator.history_length != constant_data.frame_serial")
+    );
+    assert!(accumulation_shader.contains("accumulator.flags != constant_data.history_epoch"));
+    assert!(
+        composite_shader.contains("indirect_record.history_length == constant_data.frame_serial")
+    );
+    assert!(composite_shader.contains("indirect_record.flags == constant_data.history_epoch"));
     assert!(!shade.contains("RenderPassData"));
     assert!(!composite.contains("RenderPassData"));
     assert!(!denoise.contains("RenderPassData"));

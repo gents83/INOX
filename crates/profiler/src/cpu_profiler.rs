@@ -159,6 +159,11 @@ impl CpuProfiler {
     }
 
     pub fn write_profile_file(&self) {
+        self.write_profile_file_to("app.inox_profile");
+    }
+
+    pub fn write_profile_file_to(&self, profile_file_name: impl AsRef<std::path::Path>) {
+        let profile_file_name = profile_file_name.as_ref();
         let end_time = self.get_elapsed_time();
         let mut thread_data = HashMap::new();
         let locked_data = self.locked_data.lock().unwrap();
@@ -214,11 +219,9 @@ impl CpuProfiler {
             }
         }
 
-        let profile_file_name = "app.inox_profile";
-
         let f = BufWriter::new(File::create(profile_file_name).unwrap());
         serde_json::to_writer(f, &data).unwrap();
 
-        println!("Profile file {profile_file_name} written");
+        println!("Profile file {} written", profile_file_name.display());
     }
 }

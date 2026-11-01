@@ -33,18 +33,26 @@ fn write_empty(pixel: u32) {
     data_buffer_2[o] = 0.0; data_buffer_2[o + 1u] = 0.0; data_buffer_2[o + 2u] = 0.0; data_buffer_2[o + 3u] = 0.0;
 }
 
+fn finite_vector(value: vec3<f32>) -> bool {
+    return all(value == value) && all(abs(value) < vec3<f32>(65504.0));
+}
+
 @compute
 @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (!packed_scene_valid()) { return; }
-    let dimensions = vec2<u32>(u32(constant_data.screen_width), u32(constant_data.screen_height));
-    if (id.x >= dimensions.x || id.y >= dimensions.y) { return; }
-    let pixel = id.y * dimensions.x + id.x;
-    let visibility = textureLoad(visibility_texture, id.xy, 0).r;
+    let render_dimensions = vec2<u32>(u32(constant_data.render_width), u32(constant_data.render_height));
+    if (id.x >= render_dimensions.x || id.y >= render_dimensions.y) { return; }
+    let pixel = id.y * render_dimensions.x + id.x;
+    let render_pixel = id.xy;
+    let visibility = textureLoad(visibility_texture, render_pixel, 0).r;
     if (visibility == 0u || (visibility & 0xFF000000u) == 0xFF000000u) { write_empty(pixel); return; }
 
-    let depth = textureLoad(depth_texture, id.xy, 0);
-    let hit_point = surface_pixel_to_world(id.xy, dimensions, depth);
+    let depth = textureLoad(depth_texture, render_pixel, 0);
+    // Use the raster pixel center that produced this depth. The inverse view-projection
+    // already carries the output-space camera aspect ratio.
+    let hit_point = surface_pixel_to_world(render_pixel, render_dimensions, depth);
+    if (!finite_vector(hit_point)) { write_empty(pixel); return; }
     // The encoded instance occupies the upper 24 bits. Reject zero and the
     // reserved miss value before subtracting one, so malformed visibility
     // cannot wrap to a huge packed-scene index.
@@ -90,7 +98,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let w0 = transform_vector(p0, position_scale, orientation, scale);
     let w1 = transform_vector(p1, position_scale, orientation, scale);
     let w2 = transform_vector(p2, position_scale, orientation, scale);
-    let normal = normalize(cross(w1 - w0, w2 - w0));
+    let unnormalized_normal = cross(w1 - w0, w2 - w0);
+    if (!finite_vector(unnormalized_normal)
+        || dot(unnormalized_normal, unnormalized_normal) <= 0.0) {
+        write_empty(pixel);
+        return;
+    }
+    let normal = normalize(unnormalized_normal);
     let material_index = bitcast<i32>(scene_data[mesh_base + 3u]);
     if (material_index == INVALID_INDEX || material_index < 0 || material_index >= i32(MAX_NUM_MATERIALS)
         || !scene_index_valid(8u, u32(material_index), 48u)) {
@@ -100,7 +114,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let material_id = u32(material_index);
     let o = pixel * SIZE_OF_DATA_BUFFER_ELEMENT;
     data_buffer_0[o] = hit_point.x; data_buffer_0[o + 1u] = hit_point.y; data_buffer_0[o + 2u] = hit_point.z;
-    data_buffer_0[o + 3u] = f32(pack2x16float(octahedral_mapping(normal)));
+    data_buffer_0[o + 3u] = bitcast<f32>(pack2x16float(octahedral_mapping(normal)));
     data_buffer_1[o] = f32(material_id); data_buffer_1[o + 1u] = 1.0; data_buffer_1[o + 2u] = 1.0; data_buffer_1[o + 3u] = 0.0;
     data_buffer_2[o] = 0.0; data_buffer_2[o + 1u] = f32(instance_id); data_buffer_2[o + 2u] = 0.0; data_buffer_2[o + 3u] = 0.0;
 }

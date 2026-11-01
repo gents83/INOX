@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
 };
 
@@ -8,6 +8,7 @@ use crate::{AsBinding, BufferId, BufferRef, RenderContext};
 #[derive(Default)]
 pub struct BindingDataBuffer {
     pub buffers: RwLock<HashMap<BufferId, BufferRef>>,
+    dirty_buffers: RwLock<HashSet<BufferId>>,
     changed_this_frame: RwLock<HashMap<BufferId, bool>>,
 }
 
@@ -24,15 +25,16 @@ impl BindingDataBuffer {
         !self.buffers.read().unwrap().contains_key(&id)
     }
     fn is_buffer_or_usage_changed(&self, id: BufferId, usage: wgpu::BufferUsages) -> bool {
-        if self.is_buffer_changed(id) {
-            return true;
-        }
-        let buffers = self.buffers.read().unwrap();
-        let buffer = buffers.get(&id).unwrap();
-        !buffer.usage().contains(usage)
+        self.buffers
+            .read()
+            .unwrap()
+            .get(&id)
+            .is_none_or(|buffer| !buffer.usage().contains(usage))
     }
+    /// Schedule one CPU-to-GPU upload; later bindings of the same buffer in
+    /// this frame reuse that upload unless its GPU allocation changes.
     pub fn mark_buffer_as_changed(&self, id: BufferId) {
-        self.changed_this_frame.write().unwrap().insert(id, true);
+        self.dirty_buffers.write().unwrap().insert(id);
     }
     pub fn clear_buffers_changed(&self) {
         self.changed_this_frame.write().unwrap().clear();
@@ -49,16 +51,21 @@ impl BindingDataBuffer {
     where
         T: AsBinding,
     {
-        let mut is_changed = self.is_buffer_or_usage_changed(id, usage);
-        if is_changed {
+        let allocation_changed = self.is_buffer_or_usage_changed(id, usage);
+        let data_changed = self.dirty_buffers.write().unwrap().remove(&id);
+        if !allocation_changed && !data_changed {
+            return false;
+        }
+
+        let buffer_changed = {
             let mut bind_data_buffer = self.buffers.write().unwrap();
             let buffer = bind_data_buffer.entry(id).or_default();
-            is_changed |= buffer.bind(label, data, count, usage, render_context);
-            if is_changed {
-                self.mark_buffer_as_changed(id);
-            }
+            buffer.bind(label, data, count, usage, render_context)
+        };
+        if buffer_changed {
+            self.changed_this_frame.write().unwrap().insert(id, true);
         }
-        is_changed
+        true
     }
     pub fn bind_buffer<T>(
         &self,
@@ -88,12 +95,15 @@ impl BindingDataBuffer {
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC;
-        let mut buffers = self.buffers.write().unwrap();
-        let buffer = buffers.entry(id).or_default();
-        let changed = buffer.bind(None, data, None, usage, render_context);
-        if changed {
-            self.mark_buffer_as_changed(id);
+        let buffer_changed = {
+            let mut buffers = self.buffers.write().unwrap();
+            let buffer = buffers.entry(id).or_default();
+            buffer.bind(None, data, None, usage, render_context)
+        };
+        self.dirty_buffers.write().unwrap().remove(&id);
+        if buffer_changed {
+            self.changed_this_frame.write().unwrap().insert(id, true);
         }
-        changed
+        buffer_changed
     }
 }

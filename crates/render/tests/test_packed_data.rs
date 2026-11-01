@@ -25,7 +25,18 @@ fn packed_headers_and_ranges_keep_their_gpu_layout() {
 }
 
 #[test]
-fn packed_record_descriptors_are_versioned_and_word_addressable() {
+fn packed_scene_wgsl_header_matches_the_rust_layout() {
+    let common = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("data_raw/shaders/wgsl/common.inc");
+    let source = std::fs::read_to_string(common).unwrap();
+    let expected = format!("const PACKED_SCENE_HEADER_WORDS: u32 = {PACKED_SCENE_HEADER_WORDS}u;");
+    assert!(source.contains(&expected), "WGSL must declare `{expected}`");
+}
+
+#[test]
+fn packed_record_layouts_match_wgsl_versions_and_strides() {
+    assert_eq!(WAVEFRONT_RECORD_VERSION, 2);
     let expected = [
         ("RayQueueRecord", 16),
         ("HitRecord", 8),

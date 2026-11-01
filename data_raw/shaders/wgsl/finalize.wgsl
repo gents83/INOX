@@ -23,8 +23,6 @@ struct Accumulator {
 
 @group(0) @binding(1)
 var<storage, read> final_accumulator: array<Accumulator>;
-@group(0) @binding(2)
-var previous_texture: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) in_vertex_index: u32) -> VertexOutput {
@@ -52,22 +50,9 @@ fn fs_main(v_in: VertexOutput) -> @location(0) vec4<f32> {
     );
     let pixel_index = data_pixel.y * data_dimensions.x + data_pixel.x;
 
-    var radiance = final_accumulator[pixel_index].radiance_and_weight.xyz;
-    if (constant_data.frame_index > 0u
-        && final_accumulator[pixel_index].history_length > 0u
-        && final_accumulator[pixel_index].flags == constant_data.history_epoch) {
-        let prev_value = textureLoad(previous_texture, data_pixel, 0).rgb;
-        let moments = final_accumulator[pixel_index].first_and_second_moment;
-        let variance = max(moments.y - moments.x * moments.x, 0.0001);
-        let sigma = sqrt(variance) * 2.0;
-        let lower = max(radiance - vec3<f32>(sigma), vec3<f32>(0.0));
-        let upper = radiance + vec3<f32>(sigma);
-        let clamped_previous = clamp(prev_value, lower, upper);
-        let frame_index = f32(min(final_accumulator[pixel_index].history_length, 1000u));
-        let weight = 1.0 / max(frame_index, 1.0);
-        radiance = mix(clamped_previous, radiance, weight);
-    }
-     
-    var out_color = vec4<f32>(radiance, 1.);   
+    let radiance = final_accumulator[pixel_index].radiance_and_weight.xyz;
+    let finite_radiance = all(radiance == radiance)
+        && all(abs(radiance) < vec3<f32>(65504.0));
+    let out_color = vec4<f32>(select(vec3<f32>(0.0), radiance, finite_radiance), 1.0);
     return out_color;
 }

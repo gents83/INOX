@@ -21,3 +21,6 @@ pub mod resources;
 pub mod shapes;
 pub mod systems;
 pub mod textures;
+
+#[cfg(test)]
+mod tests;

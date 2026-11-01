@@ -44,6 +44,8 @@ fn safe_normalize(value: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
         finite_scalar(length_squared) && length_squared > MATH_EPSILON);
 }
 
+#import "wavefront_accumulation.inc"
+
 fn analytic_sky(direction: vec3<f32>) -> vec3<f32> {
     let height = clamp(direction.y * 0.5 + 0.5, 0.0, 1.0);
     return mix(vec3<f32>(0.015, 0.02, 0.04), vec3<f32>(0.12, 0.22, 0.45), height);
@@ -66,10 +68,17 @@ fn load_material(material_index: u32, word: u32) -> f32 {
     return bitcast<f32>(scene_data[table_offset(8u) + material_index * 48u + word]);
 }
 
-fn add_indirect(pixel_index: u32, value: vec3<f32>) {
-    if (pixel_index >= arrayLength(&indirect_accumulator) || !finite_vector(value)) { return; }
-    let current = sanitize_vector(indirect_accumulator[pixel_index].radiance_and_weight.xyz);
-    indirect_accumulator[pixel_index].radiance_and_weight = vec4<f32>(sanitize_vector(current + value), 1.0);
+fn direct_light_represents_emissive_instance(instance_id: u32) -> bool {
+    let light_count = table_words(10u) / 16u;
+    for (var light_index = 0u; light_index < light_count; light_index += 1u) {
+        if (!scene_index_valid(10u, light_index, 16u)) { continue; }
+        let light_base = table_offset(10u) + light_index * 16u;
+        if (scene_data[light_base + 15u] == GPULIGHT_SYNTHETIC_EMISSIVE_MARKER
+            && scene_data[light_base + 14u] == instance_id) {
+            return true;
+        }
+    }
+    return false;
 }
 
 @compute
@@ -85,6 +94,10 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     if (hit.ray_index >= arrayLength(&ray_queue)) { return; }
     let ray = ray_queue[hit.ray_index];
     if (!finite_vector(ray.throughput.xyz) || !finite_vector(ray.direction_and_t_max.xyz)) { return; }
+    if (hit.visibility_id != 0u) {
+        record_indirect_luminance_diagnostic(ray.pixel_index, vec3<f32>(0.0), 0u);
+    }
+    record_indirect_luminance_diagnostic(ray.pixel_index, vec3<f32>(0.0), 2u);
     if (hit.visibility_id == 0u) {
         let environment = environment_radiance(ray.direction_and_t_max.xyz);
         let sky = environment * max(ray.throughput.xyz, vec3<f32>(0.0));
@@ -103,18 +116,25 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         return;
     }
     let material_id = u32(material_index);
+    record_first_bounce_hit_material(ray.pixel_index, ray.bounce, material_id);
     let emissive = sanitize_vector(vec3<f32>(
         load_material(material_id, 24u),
         load_material(material_id, 25u),
         load_material(material_id, 26u)
     ) * max(load_material(material_id, 27u), 0.0));
-    let base_color = sanitize_vector(vec3<f32>(
-        load_material(material_id, 20u),
-        load_material(material_id, 21u),
-        load_material(material_id, 22u)
-    ));
+    // PrimaryPass rays start at bounce 1 from the G-buffer. Suppress their
+    // indirect emitter hit only when DirectCandidates has a matching source.
+    let represented_emitter = direct_light_represents_emissive_instance(hit.instance_id);
+    let covered_primary_emitter = ray.bounce == 1u
+        && (ray.flags & RAY_FLAG_PRIMARY_DIFFUSE_DIRECT_ESTIMATED) != 0u
+        && represented_emitter;
+    // A valid diffuse NEE sample owns all represented synthetic sources for this vertex.
+    let covered_secondary_emitter = ray.bounce >= 2u
+        && (ray.flags & RAY_FLAG_SECONDARY_NEE_ESTIMATED) != 0u
+        && represented_emitter;
+    if (covered_primary_emitter || covered_secondary_emitter) { return; }
     // The shade queue does not carry a geometric normal. Treat emissive
     // materials as explicitly two-sided rather than inventing a world-up
     // facing term, which biases emission based on camera direction.
-    add_indirect(ray.pixel_index, sanitize_vector(ray.throughput.xyz * (emissive + base_color * 0.05)));
+    add_indirect(ray.pixel_index, sanitize_vector(ray.throughput.xyz * emissive));
 }

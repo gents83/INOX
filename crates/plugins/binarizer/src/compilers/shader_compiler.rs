@@ -507,43 +507,72 @@ impl<const PLATFORM_TYPE: PlatformType> ShaderCompiler<PLATFORM_TYPE> {
             from_source_to_compiled.replace(source_ext.as_str(), destination_ext.as_str());
         let new_path = PathBuf::from(from_source_to_compiled);
 
-        if need_to_binarize(path, new_path.as_path()) {
-            debug_log!("Serializing {:?}", path);
-            let mut file = std::fs::File::open(path.to_str().unwrap()).unwrap();
-            let mut data = Vec::new();
-            file.read_to_end(&mut data).unwrap();
-            let shader_code = String::from_utf8(data).unwrap();
-            let preprocessed_code = Self::preprocess_code(path, shader_code);
-            let mut preprocessed_code = Self::add_required_wgsl_extensions(
-                preprocessed_code,
-                &shader_preprocessor_defs::<PLATFORM_TYPE>(),
-            );
-            preprocessed_code = Self::remove_comments(&preprocessed_code);
+        let mut file = std::fs::File::open(path.to_str().unwrap()).unwrap();
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).unwrap();
+        let shader_code = String::from_utf8(data).unwrap();
+        let preprocessed_code = Self::preprocess_code(path, shader_code);
+        let mut preprocessed_code = Self::add_required_wgsl_extensions(
+            preprocessed_code,
+            &shader_preprocessor_defs::<PLATFORM_TYPE>(),
+        );
+        preprocessed_code = Self::remove_comments(&preprocessed_code);
 
-            let result = clean_unused_definitions(&preprocessed_code);
-            match result {
-                Ok(code) => {
-                    preprocessed_code = Self::add_required_wgsl_extensions(
-                        code,
-                        &shader_preprocessor_defs::<PLATFORM_TYPE>(),
-                    );
-                }
-                Err(e) => {
-                    println!("Unable to optimize shader {path:?} with error: \n{}", e,);
-                }
+        let result = clean_unused_definitions(&preprocessed_code);
+        match result {
+            Ok(code) => {
+                preprocessed_code = Self::add_required_wgsl_extensions(
+                    code,
+                    &shader_preprocessor_defs::<PLATFORM_TYPE>(),
+                );
             }
+            Err(e) => {
+                println!("Unable to optimize shader {path:?} with error: \n{}", e,);
+            }
+        }
 
-            if self.validate_shader(&preprocessed_code, path, &new_path) {
-                let shader_data = ShaderData {
-                    wgsl_code: preprocessed_code,
-                    ..Default::default()
-                };
-                if !new_path.exists() {
-                    let result = create_dir_all(new_path.parent().unwrap());
-                    debug_assert!(result.is_ok());
+        let compiled_source_is_current = std::fs::read(&new_path)
+            .ok()
+            .and_then(|bytes| inox_serialize::deserialize::<ShaderData>(&bytes))
+            .is_some_and(|shader| shader.wgsl_code == preprocessed_code);
+        if compiled_source_is_current {
+            return;
+        }
+
+        debug_log!("Serializing {:?}", path);
+        if self.validate_shader(&preprocessed_code, path, &new_path) {
+            let shader_data = ShaderData {
+                wgsl_code: preprocessed_code,
+                ..Default::default()
+            };
+            if !new_path.exists() {
+                let result = create_dir_all(new_path.parent().unwrap());
+                debug_assert!(result.is_ok());
+            }
+            shader_data.save_to_file(new_path.as_path(), SerializationType::Binary);
+            send_reloaded_event(&self.message_hub, new_path.as_path());
+        }
+    }
+
+    fn rebuild_wgsl_shader_assets(&self) {
+        let mut pending = vec![self.data_raw_folder.join(SHADERS_FOLDER_NAME).join("wgsl")];
+        while let Some(directory) = pending.pop() {
+            let entries = match std::fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    eprintln!("Unable to read WGSL directory {directory:?}: {error}");
+                    continue;
                 }
-                shader_data.save_to_file(new_path.as_path(), SerializationType::Binary);
-                send_reloaded_event(&self.message_hub, new_path.as_path());
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().and_then(|extension| extension.to_str())
+                    == Some(WGSL_EXTENSION)
+                {
+                    self.create_wgsl_shader_data(&path);
+                }
             }
         }
     }
@@ -745,6 +774,7 @@ impl<const PLATFORM_TYPE: PlatformType> ExtensionHandler for ShaderCompiler<PLAT
                 WGSL_EXTENSION => {
                     self.create_wgsl_shader_data(path);
                 }
+                "inc" => self.rebuild_wgsl_shader_assets(),
                 VERTEX_SHADER_EXTENSION => {
                     let result = self.convert_in_spirv(path);
                     if !result {

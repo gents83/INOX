@@ -4,8 +4,8 @@ use inox_math::{matrix4_to_array, Mat4Ops, MatBase, Matrix4, VecBase, Vector2};
 use inox_uid::Uid;
 
 use crate::{
-    declare_as_binding, AsBinding, RenderContext, DEFAULT_FOV, DEFAULT_HEIGHT, DEFAULT_WIDTH,
-    ENV_MAP_UID, LUT_PBR_CHARLIE_UID, LUT_PBR_GGX_UID,
+    declare_as_binding, AsBinding, PresentationRect, RenderContext, DEFAULT_FOV, DEFAULT_HEIGHT,
+    DEFAULT_WIDTH, ENV_MAP_UID, LUT_PBR_CHARLIE_UID, LUT_PBR_GGX_UID,
 };
 
 pub const CONSTANT_DATA_FLAGS_NONE: u32 = 0;
@@ -25,6 +25,7 @@ pub const CONSTANT_DATA_FLAGS_DISPLAY_UV_0: u32 = 1 << 12;
 pub const CONSTANT_DATA_FLAGS_DISPLAY_UV_1: u32 = 1 << 13;
 pub const CONSTANT_DATA_FLAGS_DISPLAY_UV_2: u32 = 1 << 14;
 pub const CONSTANT_DATA_FLAGS_DISPLAY_UV_3: u32 = 1 << 15;
+pub const CONSTANT_DATA_FLAGS_WAVEFRONT_DIAGNOSTICS: u32 = 1 << 16;
 
 pub const DENOISER_NONE: u32 = 0;
 pub const DENOISER_TEMPORAL_VARIANCE: u32 = 1;
@@ -32,6 +33,15 @@ pub const DENOISER_BILATERAL: u32 = 2;
 pub const UPSCALER_NATIVE: u32 = 0;
 pub const UPSCALER_TEMPORAL: u32 = 1;
 pub const UPSCALER_SPATIAL: u32 = 2;
+pub const MIN_TARGET_SPP: u32 = 1;
+pub const MAX_TARGET_SPP: u32 = 256;
+pub const DEFAULT_TARGET_SPP: u32 = MAX_TARGET_SPP;
+pub const MIN_SECONDARY_NEE_SAMPLES: u32 = 1;
+pub const MAX_SECONDARY_NEE_SAMPLES: u32 = 4;
+pub const DEFAULT_SECONDARY_NEE_SAMPLES: u32 = MIN_SECONDARY_NEE_SAMPLES;
+pub const MAX_PRIMARY_RAYS_PER_FRAME: u32 = DEFAULT_WIDTH * DEFAULT_HEIGHT;
+const SAMPLING_SETTINGS_TARGET_SPP_MASK: u32 = 0x0000_ffff;
+const SAMPLING_SETTINGS_NEE_SAMPLES_SHIFT: u32 = 16;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +52,7 @@ pub struct ConstantData {
     view_proj: [[f32; 4]; 4],
     inverse_view_proj: [[f32; 4]; 4],
     screen_size: [f32; 2],
+    render_size: [f32; 2],
     frame_index: u32,
     flags: u32,
     debug_uv_coords: [f32; 2],
@@ -57,12 +68,15 @@ pub struct ConstantData {
     camera_fov: f32,
     denoiser_mode: u32,
     upscaler_mode: u32,
-    render_scale: f32,
     max_transparency_layers: u32,
     max_path_depth: u32,
     min_roulette_depth: u32,
     environment_texture_index: u32,
     history_epoch: u32,
+    frame_serial: u32,
+    sampling_settings: u32,
+    max_rays_per_frame: u32,
+    presentation_rect: [u32; 4],
 }
 
 impl Default for ConstantData {
@@ -74,6 +88,7 @@ impl Default for ConstantData {
             view_proj: Matrix4::default_identity().into(),
             inverse_view_proj: Matrix4::default_identity().into(),
             screen_size: [DEFAULT_WIDTH as _, DEFAULT_HEIGHT as _],
+            render_size: [DEFAULT_WIDTH as _, DEFAULT_HEIGHT as _],
             frame_index: 0,
             flags: 0,
             debug_uv_coords: [0.; 2],
@@ -89,12 +104,16 @@ impl Default for ConstantData {
             camera_fov: DEFAULT_FOV,
             denoiser_mode: DENOISER_TEMPORAL_VARIANCE,
             upscaler_mode: UPSCALER_NATIVE,
-            render_scale: 1.0,
             max_transparency_layers: 4,
             max_path_depth: 2,
             min_roulette_depth: 2,
             environment_texture_index: u32::MAX,
             history_epoch: 1,
+            frame_serial: 0,
+            sampling_settings: DEFAULT_TARGET_SPP
+                | (DEFAULT_SECONDARY_NEE_SAMPLES << SAMPLING_SETTINGS_NEE_SAMPLES_SHIFT),
+            max_rays_per_frame: MAX_PRIMARY_RAYS_PER_FRAME,
+            presentation_rect: [0, 0, DEFAULT_WIDTH, DEFAULT_HEIGHT],
         }
     }
 }
@@ -157,13 +176,62 @@ impl ConstantData {
     pub fn history_epoch(&self) -> u32 {
         self.history_epoch
     }
+    pub fn frame_serial(&self) -> u32 {
+        self.frame_serial
+    }
+    pub fn target_spp(&self) -> u32 {
+        (self.sampling_settings & SAMPLING_SETTINGS_TARGET_SPP_MASK)
+            .clamp(MIN_TARGET_SPP, MAX_TARGET_SPP)
+    }
+    pub fn set_target_spp(&mut self, render_context: &RenderContext, target: u32) -> &mut Self {
+        let target = target.clamp(MIN_TARGET_SPP, MAX_TARGET_SPP);
+        let settings = (self.sampling_settings & !SAMPLING_SETTINGS_TARGET_SPP_MASK) | target;
+        if self.sampling_settings != settings {
+            self.sampling_settings = settings;
+            self.invalidate_history(render_context);
+        }
+        self
+    }
+    pub fn secondary_nee_samples(&self) -> u32 {
+        ((self.sampling_settings >> SAMPLING_SETTINGS_NEE_SAMPLES_SHIFT) & 0xffff)
+            .clamp(MIN_SECONDARY_NEE_SAMPLES, MAX_SECONDARY_NEE_SAMPLES)
+    }
+    pub fn set_secondary_nee_samples(
+        &mut self,
+        render_context: &RenderContext,
+        samples: u32,
+    ) -> &mut Self {
+        let samples = samples.clamp(MIN_SECONDARY_NEE_SAMPLES, MAX_SECONDARY_NEE_SAMPLES);
+        let settings = (self.sampling_settings & SAMPLING_SETTINGS_TARGET_SPP_MASK)
+            | (samples << SAMPLING_SETTINGS_NEE_SAMPLES_SHIFT);
+        if self.sampling_settings != settings {
+            self.sampling_settings = settings;
+            self.invalidate_history(render_context);
+        }
+        self
+    }
+    pub fn max_rays_per_frame(&self) -> u32 {
+        self.max_rays_per_frame
+    }
+    pub fn set_max_rays_per_frame(
+        &mut self,
+        render_context: &RenderContext,
+        rays: u32,
+    ) -> &mut Self {
+        let rays = rays.clamp(1, MAX_PRIMARY_RAYS_PER_FRAME);
+        if self.max_rays_per_frame != rays {
+            self.max_rays_per_frame = rays;
+            self.invalidate_history(render_context);
+        }
+        self
+    }
     pub fn set_num_bounces(&mut self, render_context: &RenderContext, n: u32) -> &mut Self {
         let n = n.min(8);
         if self.num_bounces != n || self.max_path_depth != n {
             self.num_bounces = n;
             self.max_path_depth = n;
             self.min_roulette_depth = self.min_roulette_depth.min(n.saturating_sub(1));
-            self.mark_as_dirty(render_context);
+            self.invalidate_history(render_context);
         }
         self
     }
@@ -183,7 +251,7 @@ impl ConstantData {
     pub fn set_forced_lod_level(&mut self, render_context: &RenderContext, n: i32) -> &mut Self {
         if self.forced_lod_level != n {
             self.forced_lod_level = n;
-            self.mark_as_dirty(render_context);
+            self.invalidate_history(render_context);
         }
         self
     }
@@ -210,16 +278,25 @@ impl ConstantData {
     pub fn upscaler_mode(&self) -> u32 {
         self.upscaler_mode
     }
-    pub fn set_render_scale(&mut self, render_context: &RenderContext, scale: f32) -> &mut Self {
-        let scale = scale.clamp(0.25, 1.0);
-        if self.render_scale != scale {
-            self.render_scale = scale;
+    pub fn set_presentation_rect(
+        &mut self,
+        render_context: &RenderContext,
+        rect: PresentationRect,
+    ) -> &mut Self {
+        let rect = [rect.x, rect.y, rect.width, rect.height];
+        if self.presentation_rect != rect {
+            self.presentation_rect = rect;
             self.mark_as_dirty(render_context);
         }
         self
     }
-    pub fn render_scale(&self) -> f32 {
-        self.render_scale
+    pub fn presentation_rect(&self) -> PresentationRect {
+        PresentationRect {
+            x: self.presentation_rect[0],
+            y: self.presentation_rect[1],
+            width: self.presentation_rect[2],
+            height: self.presentation_rect[3],
+        }
     }
     pub fn set_max_transparency_layers(
         &mut self,
@@ -246,7 +323,7 @@ impl ConstantData {
             self.max_path_depth = depth;
             self.num_bounces = depth;
             self.min_roulette_depth = roulette_depth;
-            self.mark_as_dirty(render_context);
+            self.invalidate_history(render_context);
         }
         self
     }
@@ -261,7 +338,7 @@ impl ConstantData {
         let depth = depth.min(self.max_path_depth.saturating_sub(1));
         if self.min_roulette_depth != depth {
             self.min_roulette_depth = depth;
-            self.mark_as_dirty(render_context);
+            self.invalidate_history(render_context);
         }
         self
     }
@@ -308,14 +385,17 @@ impl ConstantData {
         render_context: &RenderContext,
         view_proj_near_far_fov: (Matrix4, Matrix4, f32, f32, f32),
         screen_size_and_debug_coords: (Vector2, Vector2),
+        render_size: Vector2,
         tlas_starting_index: u32,
     ) -> bool {
         let v = matrix4_to_array(view_proj_near_far_fov.0);
         let p = matrix4_to_array(view_proj_near_far_fov.1);
+        let render_size: [f32; 2] = render_size.into();
         let history_changed = self.view != v
             || self.proj != p
             || self.screen_size[0] != screen_size_and_debug_coords.0.x
-            || self.screen_size[1] != screen_size_and_debug_coords.0.y;
+            || self.screen_size[1] != screen_size_and_debug_coords.0.y
+            || self.render_size != render_size;
         if history_changed {
             self.frame_index = 0;
         }
@@ -329,11 +409,13 @@ impl ConstantData {
         self.inverse_view_proj =
             matrix4_to_array((view_proj_near_far_fov.1 * view_proj_near_far_fov.0).inverse());
         self.screen_size = screen_size_and_debug_coords.0.into();
+        self.render_size = render_size;
         self.debug_uv_coords = (screen_size_and_debug_coords
             .1
             .div(screen_size_and_debug_coords.0))
         .into();
         self.tlas_starting_index = tlas_starting_index;
+        self.frame_serial = self.frame_serial.wrapping_add(1).max(1);
         if self.flags & CONSTANT_DATA_FLAGS_DISPLAY_PATHTRACE == 0 {
             self.frame_index += 1;
         }
@@ -356,6 +438,28 @@ impl ConstantData {
             self.invalidate_history(render_context);
         }
         self
+    }
+
+    pub fn set_render_size(
+        &mut self,
+        render_context: &RenderContext,
+        width: u32,
+        height: u32,
+    ) -> &mut Self {
+        let render_size = [width as f32, height as f32];
+        if self.render_size != render_size {
+            self.render_size = render_size;
+            self.mark_as_dirty(render_context);
+        }
+        self
+    }
+
+    pub fn screen_size(&self) -> [f32; 2] {
+        self.screen_size
+    }
+
+    pub fn render_size(&self) -> [f32; 2] {
+        self.render_size
     }
 
     pub fn view(&self) -> [[f32; 4]; 4] {

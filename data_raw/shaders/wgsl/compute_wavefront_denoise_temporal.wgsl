@@ -24,9 +24,9 @@ fn sanitize(value: vec3<f32>) -> vec3<f32> {
 @compute
 @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    // Denoise the full-resolution accumulator produced by wavefront tracing.
-    let width = u32(constant_data.screen_width);
-    let height = u32(constant_data.screen_height);
+    // Denoise the fixed render-resolution accumulator produced by wavefront tracing.
+    let width = u32(constant_data.render_width);
+    let height = u32(constant_data.render_height);
     if (id.x >= width || id.y >= height) { return; }
     let pixel = id.y * width + id.x;
     let current = final_accumulator[pixel];
@@ -43,15 +43,26 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         && finite_scalar(previous.first_and_second_moment.y)
         && finite_scalar(previous_variance);
     let history_count = select(0u, min(previous.history_length, 65535u), history_valid);
-    let blend_denominator = f32(history_count + 1u);
+    let target_spp = target_spp_from_settings(constant_data.sampling_settings);
+    let has_sample = finite_scalar(current.radiance_and_weight.w)
+        && current.radiance_and_weight.w > 0.5;
+    let accumulate_sample = has_sample && history_count < target_spp;
     let previous_radiance = sanitize(previous.radiance_and_weight.xyz);
-    let blended = sanitize((current_radiance + previous_radiance * f32(history_count)) / blend_denominator);
-    let luminance = dot(blended, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let second_moment = luminance * luminance;
+    var mean = select(current_radiance, previous_radiance, history_valid);
+    var next_count = history_count;
+    var moments = select(vec2<f32>(0.0), previous.first_and_second_moment, history_valid);
+    if (accumulate_sample) {
+        let denominator = f32(history_count + 1u);
+        mean = sanitize((current_radiance + previous_radiance * f32(history_count)) / denominator);
+        let sample_luminance = dot(current_radiance, vec3<f32>(0.2126, 0.7152, 0.0722));
+        moments = (vec2<f32>(sample_luminance, sample_luminance * sample_luminance)
+            + moments * f32(history_count)) / denominator;
+        next_count = history_count + 1u;
+    }
     let next_history = Accumulator(
-        vec4<f32>(blended, 1.0),
-        vec2<f32>(luminance, second_moment),
-        min(history_count + 1u, 65535u),
+        vec4<f32>(mean, 1.0),
+        moments,
+        next_count,
         constant_data.history_epoch,
     );
     final_accumulator[pixel] = next_history;

@@ -109,14 +109,16 @@ impl App {
                 let message_hub = self.context.message_hub().clone();
                 let job_name = "Load Event".to_string();
                 let load_event_category = generate_uid_from_string("LOAD_EVENT_CATEGORY");
-                self.context.job_handler().add_job(
+                if let Err(error) = self.context.job_handler().add_job(
                     &load_event_category,
                     job_name.as_str(),
                     JobPriority::Low,
                     move || {
                         load_fn(&shared_data, &message_hub);
                     },
-                );
+                ) {
+                    eprintln!("could not schedule resource-load job: {error}");
+                }
             });
 
         //flush messages between frames
@@ -134,10 +136,17 @@ impl App {
 
         self.context.global_timer_mut().update();
 
-        let can_continue = self.context.scheduler_mut().run_once(
-            self.is_enabled.load(Ordering::SeqCst),
-            self.context.job_handler(),
-        );
+        let can_continue = self
+            .context
+            .scheduler_mut()
+            .run_once(
+                self.is_enabled.load(Ordering::SeqCst),
+                self.context.job_handler(),
+            )
+            .unwrap_or_else(|error| {
+                eprintln!("scheduler graph failed: {error}");
+                false
+            });
 
         self.update_events();
 

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use inox_core::ContextRc;
 use inox_render::{
-    BindingData, BindingFlags, BindingInfo, CommandBuffer, ComputePass, ComputePassData,
+    AsBinding, BindingData, BindingFlags, BindingInfo, CommandBuffer, ComputePass, ComputePassData,
     ConstantDataRw, GPUVector, Pass, RenderContext, RenderContextRc, ShaderStage, TextureView,
 };
 use inox_resources::{DataTypeResource, Resource};
@@ -11,8 +11,9 @@ use inox_uid::{generate_random_uid, generate_static_uid_from_string, Uid};
 use crate::{
     dispatch_workgroups_for, negotiated_queue_capacity_limits, queue_capacity_for_resolution,
     queue_capacity_limits_for_extent, queue_capacity_u32, queue_requested_capacity,
-    wavefront_primary_bindings, QueueHeader, RadiancePackedData, RayPackedData, RayQueueRecord,
-    ThroughputPackedData, SIZE_OF_DATA_BUFFER_ELEMENT,
+    wavefront_primary_bindings, AccumulationRecord, QueueHeader, RadiancePackedData, RayPackedData,
+    RayQueueRecord, ThroughputPackedData, SIZE_OF_DATA_BUFFER_ELEMENT,
+    WAVEFRONT_DENOISE_HISTORY_ID, WAVEFRONT_INDIRECT_ACCUMULATOR_ID, WAVEFRONT_SCENE_ID,
 };
 
 pub const COMPUTE_WAVEFRONT_PRIMARY_PIPELINE: &str =
@@ -25,6 +26,9 @@ pub struct ComputeWavefrontPrimaryPass {
     compute_pass: Resource<ComputePass>,
     binding_data: BindingData,
     constant_data: ConstantDataRw,
+    scene_data: GPUVector<u32>,
+    history_accumulator: GPUVector<AccumulationRecord>,
+    indirect_accumulator: GPUVector<AccumulationRecord>,
     gbuffer_world: GPUVector<RayPackedData>,
     gbuffer_material: GPUVector<RadiancePackedData>,
     gbuffer_auxiliary: GPUVector<ThroughputPackedData>,
@@ -77,6 +81,15 @@ impl Pass for ComputeWavefrontPrimaryPass {
             ),
             binding_data: BindingData::new(render_context, COMPUTE_WAVEFRONT_PRIMARY_NAME),
             constant_data: render_context.global_buffers().constant_data.clone(),
+            scene_data: render_context
+                .global_buffers()
+                .vector_with_id(WAVEFRONT_SCENE_ID),
+            history_accumulator: render_context
+                .global_buffers()
+                .vector_with_id(WAVEFRONT_DENOISE_HISTORY_ID),
+            indirect_accumulator: render_context
+                .global_buffers()
+                .vector_with_id(WAVEFRONT_INDIRECT_ACCUMULATOR_ID),
             gbuffer_world: render_context.global_buffers().vector::<RayPackedData>(),
             gbuffer_material: render_context
                 .global_buffers()
@@ -94,8 +107,27 @@ impl Pass for ComputeWavefrontPrimaryPass {
     fn init(&mut self, render_context: &RenderContext) {
         if self.gbuffer_world.read().unwrap().is_empty()
             || self.ray_queue.read().unwrap().is_empty()
+            || self.history_accumulator.read().unwrap().is_empty()
+            || self.indirect_accumulator.read().unwrap().is_empty()
         {
             return;
+        }
+
+        let packed_scene = render_context.global_buffers().packed_scene_data();
+        if let Err(error) = packed_scene.validate() {
+            eprintln!("Skipping invalid packed scene upload: {error}");
+            return;
+        }
+        if packed_scene.words().len() <= std::mem::size_of::<inox_render::PackedSceneHeader>() / 4 {
+            return;
+        }
+        {
+            let mut scene_data = self.scene_data.write().unwrap();
+            if scene_data.as_slice() != packed_scene.words() {
+                *scene_data = packed_scene.words().to_vec();
+                render_context.mark_as_dirty(scene_data.buffer_id());
+            }
+            render_context.update_buffer(&mut *scene_data);
         }
 
         self.binding_data.add_buffer(
@@ -139,6 +171,39 @@ impl Pass for ComputeWavefrontPrimaryPass {
                 binding_index: 2,
                 stage: ShaderStage::Compute,
                 flags: BindingFlags::Storage | BindingFlags::Read,
+                ..Default::default()
+            },
+        );
+        self.binding_data.add_buffer(
+            &mut *self.scene_data.write().unwrap(),
+            Some("Packed Scene"),
+            BindingInfo {
+                group_index: 1,
+                binding_index: 5,
+                stage: ShaderStage::Compute,
+                flags: BindingFlags::Storage | BindingFlags::Read,
+                ..Default::default()
+            },
+        );
+        self.binding_data.add_buffer(
+            &mut *self.history_accumulator.write().unwrap(),
+            Some("Progressive History"),
+            BindingInfo {
+                group_index: 1,
+                binding_index: 6,
+                stage: ShaderStage::Compute,
+                flags: BindingFlags::Storage | BindingFlags::Read,
+                ..Default::default()
+            },
+        );
+        self.binding_data.add_buffer(
+            &mut *self.indirect_accumulator.write().unwrap(),
+            Some("Current Indirect Accumulator"),
+            BindingInfo {
+                group_index: 1,
+                binding_index: 7,
+                stage: ShaderStage::Compute,
+                flags: BindingFlags::Storage | BindingFlags::ReadWrite,
                 ..Default::default()
             },
         );
@@ -206,6 +271,7 @@ impl Pass for ComputeWavefrontPrimaryPass {
         }
         if self.gbuffer_world.read().unwrap().is_empty()
             || self.ray_queue.read().unwrap().is_empty()
+            || self.scene_data.read().unwrap().is_empty()
         {
             return;
         }
@@ -237,6 +303,14 @@ impl ComputeWavefrontPrimaryPass {
         .unwrap_or(capacity_limits.fallback_capacity.max(1)) as usize;
         let pixels = (dimensions.0 as usize).saturating_mul(dimensions.1 as usize);
         let elements = SIZE_OF_DATA_BUFFER_ELEMENT.saturating_mul(pixels);
+        self.history_accumulator
+            .write()
+            .unwrap()
+            .resize(pixels, AccumulationRecord::default());
+        self.indirect_accumulator
+            .write()
+            .unwrap()
+            .resize(pixels, AccumulationRecord::default());
         self.gbuffer_world
             .write()
             .unwrap()

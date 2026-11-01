@@ -14,3 +14,6 @@ mod mesh;
 pub mod plugin;
 mod system;
 mod utils;
+
+#[cfg(test)]
+mod tests;

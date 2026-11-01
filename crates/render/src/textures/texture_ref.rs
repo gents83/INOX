@@ -396,6 +396,14 @@ impl TextureRef {
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32, mips_count: u32) {
+        let mip_level_count = mips_count.max(1);
+        if self.width == width
+            && self.height == height
+            && self.views.len() as u32 == mip_level_count
+        {
+            return;
+        }
+
         let old_width = self.width;
         let old_height = self.height;
         let old_mips_count = self.views.len() as u32;

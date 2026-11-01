@@ -38,8 +38,8 @@ fn main(
     @builtin(global_invocation_id) global_invocation_id: vec3<u32>,
 ) {
     let dimensions = vec2<u32>(
-        max(u32(constant_data.screen_width), 1u),
-        max(u32(constant_data.screen_height), 1u));
+        max(u32(constant_data.render_width), 1u),
+        max(u32(constant_data.render_height), 1u));
     let pixel = vec2<u32>(global_invocation_id.x, global_invocation_id.y);
     if (pixel.x >= dimensions.x || pixel.y >= dimensions.y) {
         return;

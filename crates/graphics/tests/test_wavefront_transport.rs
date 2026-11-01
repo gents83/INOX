@@ -2,11 +2,13 @@ use std::fs;
 use std::path::PathBuf;
 
 use inox_graphics::passes::pathtracing_common::{
-    bounded_path_depth, ior_ratio, queue_capacity_for_resolution, queue_capacity_limits_for_extent,
-    queue_capacity_u32, queue_diagnostic_marker_state, queue_fallback_capacity_for_adapter,
-    reflect_direction, refract_direction, roulette_survival_probability, wavefront_bounce_queue_id,
-    wavefront_bounce_stages, wavefront_queue_memory_bytes, QueueHeader, QueueOverflowDiagnostic,
-    RayQueue, MAX_WAVEFRONT_QUEUE_CAPACITY, WAVEFRONT_QUEUE_FALLBACK_CAPACITY,
+    bounded_path_depth, effective_primary_ray_budget, ior_ratio, primary_pixel_is_scheduled,
+    primary_pixel_sample_is_pending, queue_capacity_for_resolution,
+    queue_capacity_limits_for_extent, queue_capacity_u32, queue_diagnostic_marker_state,
+    queue_fallback_capacity_for_adapter, reflect_direction, refract_direction,
+    roulette_survival_probability, wavefront_bounce_queue_id, wavefront_bounce_stages,
+    wavefront_queue_memory_bytes, QueueHeader, QueueOverflowDiagnostic, RayQueue,
+    MAX_WAVEFRONT_QUEUE_CAPACITY, WAVEFRONT_QUEUE_FALLBACK_CAPACITY,
     WAVEFRONT_QUEUE_GPU_BYTES_PER_CAPACITY_ENTRY, WAVEFRONT_QUEUE_HOST_BYTES_PER_CAPACITY_ENTRY,
     WAVEFRONT_QUEUE_MEMORY_BUDGET_BYTES,
 };
@@ -42,6 +44,69 @@ fn braced_block_after<'a>(source: &'a str, marker: &str) -> &'a str {
         }
     }
     panic!("shader block must close");
+}
+
+#[test]
+fn secondary_nee_writer_stores_a_frame_stamped_surface_handoff() {
+    let next_bounce = shader("compute_wavefront_next_bounce.wgsl");
+    let records = shader("wavefront_records.inc");
+    let lighting = shader("wavefront_lighting.inc");
+    let pass = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/passes/compute_wavefront_next_bounce.rs"),
+    )
+    .unwrap();
+    assert!(pass.contains("frame_serial < self.last_nee_frame_serial"));
+    assert!(pass.contains("records.fill(SecondaryNeeRecord::default())"));
+    let resolver = shader("compute_wavefront_nee_resolve.wgsl");
+    let visibility = shader("compute_wavefront_visibility.wgsl");
+    assert!(next_bounce.contains("secondary_nee_records"));
+    assert!(next_bounce.contains("octahedral_mapping(normal)"));
+    assert!(next_bounce.contains("ray.throughput.xyz"));
+    assert!(!next_bounce.contains("sample_light_alias"));
+    assert!(next_bounce.contains("RAY_FLAG_SECONDARY_NEE_ESTIMATED"));
+    assert!(next_bounce.contains("constant_data.frame_serial"));
+    assert!(resolver.contains("sample_light_alias"));
+    assert!(resolver.contains("light_alias_overflowed()"));
+    assert!(!visibility.contains("sample_light_alias"));
+    assert!(!visibility.contains("secondary_nee_records"));
+    assert!(lighting.contains("PACKED_LIGHT_ALIAS_FLAG_OVERFLOW"));
+    assert!(records.contains("WAVEFRONT_SECONDARY_NEE_RECORD_STRIDE_WORDS: u32 = 8u"));
+}
+
+#[test]
+fn secondary_nee_frame_token_uses_monotonic_serial_across_history_resets() {
+    let constant_data = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../render/src/data/constant_data.rs"),
+    )
+    .unwrap();
+    let common = shader("common.inc");
+    let next = shader("compute_wavefront_next_bounce.wgsl");
+    let resolver = shader("compute_wavefront_nee_resolve.wgsl");
+    assert!(constant_data.contains("frame_serial: u32"));
+    assert!(constant_data.contains("self.frame_serial.wrapping_add(1)"));
+    assert!(common.contains("frame_serial: u32"));
+    assert!(next.contains("constant_data.frame_serial"));
+    assert!(resolver.contains("handoff.frame_token != constant_data.frame_serial"));
+}
+
+#[test]
+fn secondary_nee_resolver_validates_records_and_ignores_only_the_sampled_source() {
+    let resolver = shader("compute_wavefront_nee_resolve.wgsl");
+    let visibility = shader("compute_wavefront_visibility.wgsl");
+    assert!(resolver.contains("#import \"wavefront_accumulation.inc\""));
+    assert!(resolver.contains("secondary_nee_records"));
+    assert!(resolver.contains("handoff.frame_token != constant_data.frame_serial"));
+    assert!(resolver.contains("handoff.normal_packed"));
+    assert!(resolver.contains("handoff.path_throughput"));
+    assert!(resolver.contains("ignored_instance"));
+    assert!(resolver.contains("f32(sample_count)"));
+    assert!(resolver.contains("0xffffffffu"));
+    assert!(!visibility.contains("secondary_nee_records"));
+    assert!(!visibility.contains("WAVEFRONT_SECONDARY_NEE"));
+    let shade = shader("compute_wavefront_shade.wgsl");
+    assert!(shade.contains("RAY_FLAG_SECONDARY_NEE_ESTIMATED"));
+    assert!(shade.contains("direct_light_represents_emissive_instance(hit.instance_id)"));
 }
 
 #[test]
@@ -83,6 +148,112 @@ fn runtime_bounce_controls_keep_the_fixed_eight_stage_graph() {
     assert!(constant_data.contains("let n = n.min(8)"));
     assert!(constant_data.contains("pub fn set_max_path_depth"));
     assert!(constant_data.contains("let depth = depth.min(8)"));
+}
+
+#[test]
+fn primary_ray_budget_is_clamped_to_all_three_limits() {
+    assert_eq!(effective_primary_ray_budget(100, 60, 40), 40);
+    assert_eq!(effective_primary_ray_budget(100, 60, 80), 60);
+    assert_eq!(effective_primary_ray_budget(12, 60, 80), 12);
+    assert_eq!(effective_primary_ray_budget(12, 60, 0), 0);
+}
+
+#[test]
+fn primary_ray_schedule_rotates_without_duplicates_and_stops_at_target_spp() {
+    let pixel_count = 11u32;
+    let budget = 4u32;
+    let mut covered = std::collections::BTreeSet::new();
+    let mut sample_counts = vec![0u32; pixel_count as usize];
+    let frame_count = pixel_count.div_ceil(budget);
+    for frame_serial in 1..=frame_count {
+        let selected = (0..pixel_count)
+            .filter(|pixel| primary_pixel_is_scheduled(*pixel, frame_serial, pixel_count, budget))
+            .collect::<Vec<_>>();
+        assert!(selected.len() <= budget as usize);
+        assert_eq!(
+            selected
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            selected.len()
+        );
+        for pixel in &selected {
+            sample_counts[*pixel as usize] += 1;
+        }
+        covered.extend(selected);
+    }
+    assert_eq!(covered, (0..pixel_count).collect());
+    assert_eq!(
+        sample_counts,
+        vec![1; pixel_count as usize],
+        "every pixel must be scheduled exactly once per full cycle"
+    );
+    assert!(primary_pixel_sample_is_pending(7, 8));
+    assert!(!primary_pixel_sample_is_pending(8, 8));
+    assert!(!primary_pixel_sample_is_pending(8, 0));
+}
+
+#[test]
+fn sampling_uniform_settings_match_rust_and_wgsl_contracts() {
+    let rust = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../render/src/data/constant_data.rs"),
+    )
+    .unwrap();
+    let common = shader("common.inc");
+    assert!(rust.contains("sampling_settings: u32"));
+    assert!(rust.contains("max_rays_per_frame: u32"));
+    assert!(common.contains("sampling_settings: u32"));
+    assert!(common.contains("max_rays_per_frame: u32"));
+    assert!(common.contains("secondary_nee_samples_from_settings"));
+}
+
+#[test]
+fn primary_shader_uses_rotating_budget_and_persistent_sample_state() {
+    let primary = shader("compute_wavefront_primary.wgsl");
+    assert!(primary.contains("let chunk_size = min(budget, pixel_count - start);"));
+    assert!(primary.contains("pixel_index >= start && pixel_index < start + chunk_size"));
+    assert!(!primary.contains("pixel_count - start + pixel_index"));
+    assert!(primary.contains("constant_data.max_rays_per_frame"));
+    assert!(primary.contains("constant_data.frame_serial"));
+    assert!(primary.contains("constant_data.sampling_settings"));
+    assert!(primary.contains("history_accumulator"));
+    assert!(primary.contains("indirect_accumulator"));
+}
+
+#[test]
+fn composite_marks_current_path_samples_without_advancing_film_history() {
+    let composite = shader("compute_wavefront_composite.wgsl");
+    assert!(composite.contains("indirect_record.radiance_and_weight.w"));
+    assert!(composite.contains("sampled_this_frame"));
+    assert!(!composite.contains("final_accumulator[pixel].history_length + 1u"));
+}
+
+#[test]
+fn progressive_history_pass_remains_active_when_denoising_is_disabled() {
+    let pass = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/passes/compute_wavefront_denoise.rs"),
+    )
+    .unwrap();
+    assert!(pass.contains("DenoiserKind::Temporal => true"));
+}
+
+#[test]
+fn finalize_does_not_apply_a_second_temporal_average_to_the_film() {
+    let finalize = shader("finalize.wgsl");
+    assert!(!finalize.contains("mix(clamped_previous, radiance, weight)"));
+}
+
+#[test]
+fn secondary_nee_resolver_samples_configured_count_from_surface_handoff() {
+    let records = shader("wavefront_records.inc");
+    let next = shader("compute_wavefront_next_bounce.wgsl");
+    let resolver = shader("compute_wavefront_nee_resolve.wgsl");
+    assert!(records.contains("normal_packed: u32"));
+    assert!(records.contains("path_throughput: vec3<f32>"));
+    assert!(!next.contains("sample_light_alias"));
+    assert!(resolver.contains("sample_light_alias"));
+    assert!(resolver.contains("secondary_nee_samples_from_settings"));
+    assert!(resolver.contains("/ (selection_probability * f32(sample_count))"));
 }
 
 #[test]
@@ -251,6 +422,38 @@ fn native_default_dimensions_fit_queue_budget_when_adapter_limits_permit() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn native_maximize_extent_queue_capacity_covers_1920x1200() {
+    let dimensions = (1920, 1200);
+    let native_budget =
+        inox_graphics::passes::pathtracing_common::WAVEFRONT_NATIVE_QUEUE_MEMORY_BUDGET_BYTES;
+    let limits = inox_render::QueueCapacityLimits {
+        max_storage_buffer_binding_size: native_budget as u64,
+        max_buffer_size: native_budget as u64,
+        fallback_capacity: WAVEFRONT_NATIVE_QUEUE_FALLBACK_CAPACITY as u32,
+    };
+    let limits = queue_capacity_limits_for_extent(limits, dimensions.0, dimensions.1);
+    let primary = queue_capacity_for_resolution(
+        dimensions.0,
+        dimensions.1,
+        std::mem::size_of::<inox_graphics::RayQueueRecord>() as u32,
+        1,
+        limits,
+    )
+    .unwrap() as usize;
+    let pixels = dimensions.0 as usize * dimensions.1 as usize;
+
+    assert!(
+        primary >= pixels,
+        "native queue policy must not truncate the 1920x1200 maximize extent: {primary} < {pixels}"
+    );
+    assert!(
+        wavefront_queue_memory_bytes(pixels) <= native_budget,
+        "full-coverage primary capacity must fit the native host+GPU queue budget"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn large_native_extent_uses_conservative_queue_fallback() {
     let limits = inox_render::QueueCapacityLimits {
         max_storage_buffer_binding_size: WAVEFRONT_NATIVE_QUEUE_MEMORY_BUDGET_BYTES as u64,
@@ -342,15 +545,20 @@ fn shared_hit_header_resets_immediately_before_each_traversal_dispatch() {
 }
 
 #[test]
-fn packed_normals_use_numeric_f32_encoding() {
+fn continuation_normals_come_from_the_packed_hit_triangle() {
+    let surface = shader("compute_wavefront_surface.wgsl");
     let primary = shader("compute_wavefront_primary.wgsl");
     let direct = shader("compute_wavefront_direct_candidates.wgsl");
     let visibility = shader("compute_wavefront_visibility.wgsl");
     let next = shader("compute_wavefront_next_bounce.wgsl");
-    for source in [&primary, &direct, &visibility, &next] {
-        assert!(source.contains("unpack2x16float(u32(gbuffer_world"));
-        assert!(!source.contains("bitcast<u32>(gbuffer_world"));
+    assert!(surface.contains("bitcast<f32>(pack2x16float(octahedral_mapping(normal)))"));
+    for source in [&primary, &direct, &visibility] {
+        assert!(source.contains("unpack2x16float(bitcast<u32>(gbuffer_world"));
+        assert!(!source.contains("unpack2x16float(u32(gbuffer_world"));
     }
+    assert!(!next.contains("gbuffer_world"));
+    assert!(next.contains("let face_normal = cross(w1 - w0, w2 - w0);"));
+    assert!(next.contains("let surface_normal = safe_normalize(face_normal"));
 }
 
 #[test]
@@ -402,14 +610,13 @@ fn bounce_dispatches_consume_shared_hit_args_and_chain_queues() {
 fn tir_forces_reflection_and_preserves_throughput() {
     let source = shader("compute_wavefront_next_bounce.wgsl");
     let tir_start = source.find("if (tir) {").unwrap();
-    let lobe_start = source.find("} else if (selector < p_transmission").unwrap();
     let estimator_start = source.find("if (!tir) {").unwrap();
     let tir_block = braced_block_after(&source[tir_start..], "if (tir) {");
     let estimator_block = braced_block_after(&source[estimator_start..], "if (!tir) {");
 
-    assert!(tir_start < lobe_start);
-    assert!(lobe_start < estimator_start);
-    assert!(tir_block.contains("direction = reflection;"));
+    assert!(tir_start < estimator_start);
+    assert!(source.contains("let tir = material_tir && diffuse_probability <= MATH_EPSILON;"));
+    assert!(tir_block.contains("direction = safe_normalize(reflect(-view, normal), normal);"));
     assert!(tir_block.contains("p_lobe = 1.0;"));
     assert!(tir_block.contains("p_direction = 1.0;"));
     assert!(tir_block.contains("throughput = ray.throughput.xyz;"));
@@ -522,12 +729,13 @@ fn cpu_activation_uses_static_resources_not_gpu_queue_counts() {
 }
 
 #[test]
-fn material_ids_are_numeric_between_surface_and_bounce() {
+fn continuation_material_resolves_through_the_hit_instance_mesh() {
     let surface = shader("compute_wavefront_surface.wgsl");
     let next = shader("compute_wavefront_next_bounce.wgsl");
     assert!(surface.contains("data_buffer_1[o] = f32(material_id)"));
-    assert!(next.contains("let material_id = u32(material_value);"));
-    assert!(!next.contains("bitcast<i32>(bitcast<u32>(gbuffer_material[offset]))"));
+    assert!(next.contains("let material_index = bitcast<i32>(scene_data[mesh_base + 3u]);"));
+    assert!(next.contains("let material_id = u32(material_index);"));
+    assert!(!next.contains("gbuffer_material"));
 }
 
 #[test]
@@ -556,44 +764,32 @@ fn queue_pass_error_fallbacks_use_negotiated_nonzero_capacity() {
 }
 
 #[test]
-fn wavefront_buffers_keep_full_resolution_with_non_native_render_scale() {
-    let dimensions = (1920, 1080);
+fn wavefront_buffers_follow_fixed_render_extent_and_upscale_to_surface() {
+    let dimensions = inox_render::FrameDimensions::new(2560, 1440).unwrap();
+    let render = dimensions.render_dimensions();
+    assert_eq!(render, (1920, 1080));
+    assert_eq!(dimensions.render_stride, 1920);
+    assert_eq!(dimensions.storage_stride, 2560);
+    assert_eq!(dimensions.render_pixel_count().unwrap(), 1920 * 1080);
+    assert_eq!(dimensions.storage_pixel_count().unwrap(), 2560 * 1440);
+
     let limits = inox_render::QueueCapacityLimits {
         fallback_capacity: u32::MAX,
         ..Default::default()
     };
-    let full_capacity =
-        queue_capacity_for_resolution(dimensions.0, dimensions.1, 16, 1, limits).unwrap();
-    let scaled_capacity = queue_capacity_for_resolution(960, 540, 16, 1, limits).unwrap();
-    assert!(scaled_capacity < full_capacity);
-    assert_eq!(
-        queue_capacity_for_resolution(
-            1920,
-            1080,
-            16,
-            1,
-            inox_render::QueueCapacityLimits::default()
-        )
-        .unwrap(),
-        2_073_600
-    );
+    let render_capacity = queue_capacity_for_resolution(render.0, render.1, 16, 1, limits).unwrap();
+    let output_capacity = queue_capacity_for_resolution(
+        dimensions.surface.width,
+        dimensions.surface.height,
+        16,
+        1,
+        limits,
+    )
+    .unwrap();
+    assert!(render_capacity < output_capacity);
     assert_eq!(MAX_WAVEFRONT_QUEUE_CAPACITY, 2_796_202);
-    assert_eq!(
-        queue_capacity_for_resolution(
-            3840,
-            2160,
-            16,
-            1,
-            inox_render::QueueCapacityLimits::default()
-        )
-        .unwrap(),
-        2_097_152
-    );
     assert_eq!(queue_capacity_u32(usize::MAX), u32::MAX);
 
-    // Visibility, G-buffer, direct/indirect accumulators, and all wavefront
-    // queues are full-resolution resources.  Render scale is reconstructed by
-    // the final upscale pass, so queue capacity must not silently use it.
     for pass in [
         "compute_wavefront_primary.rs",
         "compute_wavefront_traversal.rs",
@@ -628,41 +824,83 @@ fn wavefront_buffers_keep_full_resolution_with_non_native_render_scale() {
     let temporal = shader("compute_wavefront_denoise_temporal.wgsl");
     let bilateral = shader("compute_wavefront_denoise_bilateral.wgsl");
     let upscale = shader("compute_wavefront_upscale.wgsl");
-    for source in [&composite, &temporal, &bilateral, &upscale] {
-        assert!(source.contains("u32(constant_data.screen_width)"));
-        assert!(!source.contains("screen_width * constant_data.render_scale"));
+    for source in [&composite, &temporal, &bilateral] {
+        assert!(source.contains("constant_data.render_width"));
+        assert!(source.contains("constant_data.render_height"));
     }
-    assert!(upscale.contains("let source_index = id.y * width + id.x"));
+    assert!(upscale.contains("constant_data.render_width"));
+    assert!(upscale.contains("constant_data.screen_width"));
+    assert!(upscale.contains("let output_index = id.y * output_size.x + id.x"));
+    assert!(upscale.contains("load_source"));
 }
 
 #[test]
-fn transparency_uses_full_resolution_pixel_indexing() {
+fn transparency_resolve_dispatches_from_live_queue_count() {
+    let resolve = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/passes/compute_wavefront_transparency.rs"),
+    )
+    .unwrap();
+    assert!(resolve.contains("dispatch_indirect"));
+    assert!(!resolve.contains("queue.read().unwrap().len().div_ceil(64)"));
+
+    let viewer = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugins/viewer/src/viewer.rs"),
+    )
+    .unwrap();
+    assert!(viewer.contains("ComputeWavefrontTransparencyDispatchPass"));
+}
+
+#[test]
+fn wavefront_pixel_stages_use_render_extent_and_upscale_to_output() {
+    for name in [
+        "compute_wavefront_surface.wgsl",
+        "compute_wavefront_primary.wgsl",
+        "compute_wavefront_direct_candidates.wgsl",
+        "compute_wavefront_visibility.wgsl",
+        "compute_wavefront_ao_resolve.wgsl",
+        "compute_wavefront_transparency.wgsl",
+        "compute_wavefront_composite.wgsl",
+        "compute_wavefront_denoise_temporal.wgsl",
+        "compute_wavefront_denoise_bilateral.wgsl",
+    ] {
+        let source = shader(name);
+        assert!(source.contains("constant_data.render_width"), "{name}");
+        assert!(source.contains("constant_data.render_height"), "{name}");
+    }
+
+    let surface = shader("compute_wavefront_surface.wgsl");
+    assert!(surface.contains("let render_pixel = id.xy"));
+    assert!(surface.contains("textureLoad(visibility_texture, render_pixel, 0)"));
+    assert!(surface.contains("textureLoad(depth_texture, render_pixel, 0)"));
+    assert!(surface.contains("surface_pixel_to_world(render_pixel, render_dimensions, depth)"));
+    assert!(!surface.contains("output_pixel"));
+    let upscale = shader("compute_wavefront_upscale.wgsl");
+    assert!(upscale.contains("constant_data.render_width"));
+    assert!(upscale.contains("constant_data.render_height"));
+    assert!(upscale.contains("constant_data.screen_width"));
+    assert!(upscale.contains("constant_data.screen_height"));
+}
+
+#[test]
+fn transparency_uses_render_resolution_pixel_indexing() {
     let source = shader("compute_wavefront_transparency.wgsl");
-    assert!(source.contains("let width = u32(constant_data.screen_width);"));
-    assert!(source.contains("let height = u32(constant_data.screen_height);"));
-    assert!(!source.contains("screen_width * constant_data.render_scale"));
-    assert!(!source.contains("screen_height * constant_data.render_scale"));
+    assert!(source.contains("let width = u32(constant_data.render_width);"));
+    assert!(source.contains("let height = u32(constant_data.render_height);"));
+    assert!(source.contains("let pixel = id.y * width + id.x"));
 }
 
 #[test]
-fn direct_lighting_and_ao_use_full_resolution_pixel_strides() {
+fn direct_lighting_and_ao_use_render_resolution_pixel_strides() {
     for name in [
         "compute_wavefront_direct_candidates.wgsl",
         "compute_wavefront_visibility.wgsl",
         "compute_wavefront_ao_resolve.wgsl",
     ] {
         let source = shader(name);
-        assert!(source.contains("u32(constant_data.screen_width)"), "{name}");
+        assert!(source.contains("u32(constant_data.render_width)"), "{name}");
         assert!(
-            source.contains("u32(constant_data.screen_height)"),
-            "{name}"
-        );
-        assert!(
-            !source.contains("screen_width * constant_data.render_scale"),
-            "{name}"
-        );
-        assert!(
-            !source.contains("screen_height * constant_data.render_scale"),
+            source.contains("u32(constant_data.render_height)"),
             "{name}"
         );
         assert!(
@@ -679,10 +917,9 @@ fn entering_and_exiting_ior_ratios_are_reciprocal() {
     assert!((ior_ratio(true, ior) - (1.0 / ior)).abs() < f32::EPSILON);
     assert!((ior_ratio(false, ior) - ior).abs() < f32::EPSILON);
     assert_eq!(ior_ratio(true, f32::NAN), 1.0 / 1.5);
-    let source = shader("compute_wavefront_next_bounce.wgsl");
-    assert!(source.contains("let eta_i = select(ior, 1.0, front_face);"));
-    assert!(source.contains("let eta_t = select(1.0, ior, front_face);"));
-    assert!(source.contains("let eta = eta_i / eta_t;"));
+    let source = shader("wavefront_bsdf.inc");
+    assert!(source.contains("let entering = dot(v, n) >= 0.0;"));
+    assert!(source.contains("return select(material.ior, 1.0 / material.ior, entering);"));
 }
 
 #[test]
@@ -694,14 +931,16 @@ fn invalid_material_ids_are_rejected_before_packed_access() {
     assert!(surface.contains("material_index == INVALID_INDEX"));
     assert!(surface.contains("material_index >= i32(MAX_NUM_MATERIALS)"));
     assert!(surface.contains("write_empty(pixel);"));
-    for source in [&bounce, &transparency] {
-        assert!(source.contains("material_value != material_value"));
-        assert!(source.contains("material_value >= f32(MAX_NUM_MATERIALS)"));
-        assert!(source.contains("let material_id = u32(material_value);"));
-    }
+    assert!(bounce.contains("material_index < 0"));
+    assert!(bounce.contains("material_index >= i32(MAX_NUM_MATERIALS)"));
+    assert!(bounce.contains("let material_id = u32(material_index);"));
+    assert!(bounce.contains("!scene_index_valid(8u, u32(material_index), 48u)"));
+    assert!(transparency.contains("material_value != material_value"));
+    assert!(transparency.contains("material_value >= f32(MAX_NUM_MATERIALS)"));
+    assert!(transparency.contains("let material_id = u32(material_value);"));
     assert!(
-        bounce.find("material_value != material_value").unwrap()
-            < bounce.find("load_material(material_id, 16u)").unwrap()
+        bounce.find("material_index < 0").unwrap()
+            < bounce.find("wavefront_bsdf_load_material").unwrap()
     );
     assert!(
         transparency
@@ -783,17 +1022,21 @@ fn packed_scene_material_and_visibility_reads_are_rejected_before_access() {
     let next = shader("compute_wavefront_next_bounce.wgsl");
     let visibility = shader("compute_wavefront_visibility.wgsl");
     let direct = shader("compute_wavefront_direct_candidates.wgsl");
+    let lighting = shader("wavefront_lighting.inc");
     let traversal = shader("compute_wavefront_traversal.wgsl");
     assert!(direct.contains("!packed_scene_valid()"));
-    assert!(direct.contains(
+    assert!(lighting.contains(
         "!range_has_words(11u, record_relative, PACKED_LIGHT_ALIAS_RECORD_STRIDE_WORDS)"
     ));
-    assert!(direct.contains("!scene_index_valid(10u, light_id, 16u)"));
+    assert!(lighting.contains("!scene_index_valid(10u, light_id, 16u)"));
     assert!(traversal.contains("if (!packed_scene_valid()) { return; }"));
     assert!(transparency.contains("if (!scene_index_valid(8u, material_id, 48u)) { return; }"));
     assert!(shade.contains("!scene_index_valid(8u, u32(material_index), 48u)"));
-    assert!(next.contains("if (!scene_index_valid(8u, material_id, 48u)) { return; }"));
-    assert!(visibility.contains("if (!scene_index_valid(3u, instance, 4u)) { continue; }"));
+    assert!(next.contains("!scene_index_valid(8u, u32(material_index), 48u)"));
+    assert!(next.contains("scene_data[mesh_base + 3u]"));
+    assert!(
+        visibility.contains("instance == ignored_instance || !scene_index_valid(3u, instance, 4u)")
+    );
     assert!(visibility.contains("if (!scene_index_valid(4u, transform_id, 16u) || !scene_index_valid(5u, mesh_index, 16u)) { continue; }"));
     assert!(visibility.contains("!range_has_words(0u, io, index_count)"));
     assert!(visibility.contains("!range_has_words_at(1u, vbase, i0, 1u)"));
@@ -805,6 +1048,7 @@ fn packed_scene_material_and_visibility_reads_are_rejected_before_access() {
         &traversal,
         &visibility,
         &direct,
+        &lighting,
         &transparency,
         &shade,
         &next,
@@ -854,57 +1098,121 @@ fn transport_properties_cover_all_lobes_and_finite_termination_contracts() {
             assert!(refracted.iter().all(|v| v.is_finite()));
         }
     }
-    assert!(source.contains("cosine_sample(normal"));
-    assert!(source.contains("cosine_sample(reflection"));
-    assert!(source.contains("eta_scale = eta * eta"));
+    let bsdf = shader("wavefront_bsdf.inc");
+    assert!(source.contains("#import \"wavefront_bsdf.inc\""));
+    assert!(bsdf.contains("wavefront_bsdf_sample_ggx_half_vector"));
+    assert!(bsdf.contains("wavefront_bsdf_direction_pdf"));
+    assert!(bsdf.contains("if (dot(n, direction) <= MATH_EPSILON)"));
+    assert!(source.contains("eta_scale = select(eta * eta, 1.0, material_tir)"));
     assert!(source.contains("if (tir) {"));
     assert!(source.contains("p_direction <= MATH_EPSILON"));
     assert!(source.contains("throughput /= survival"));
     assert!(source.contains("finite_vector(throughput)"));
+
+    let legacy = shader("pathtracing.inc");
+    let invalid_ggx = braced_block_after(&legacy, "if (NdotL <= 0.)");
+    assert!(invalid_ggx.contains("result.direction = l;"));
+    assert!(invalid_ggx.contains("result.pdf = 0."));
+    assert!(invalid_ggx.contains("result.weight = vec3<f32>(0.)"));
+    assert!(invalid_ggx.contains("return result;"));
 }
 
 #[test]
 fn direct_reservoir_normalizes_selected_sample_and_invalidates_history() {
     let source = shader("compute_wavefront_direct_candidates.wgsl");
+    let lighting = shader("wavefront_lighting.inc");
     assert!(source.contains("previous.flags == constant_data.history_epoch"));
     assert!(source.contains("neighbor.flags == constant_data.history_epoch"));
     assert!(source.contains("selected * reservoir.weight_sum"));
-    assert!(source.contains("f32(max(reservoir.candidate_count, 1u)) * selected_weight"));
+    assert!(source.contains("f32(max(reservoir.candidate_count, 1u)) * selected_target"));
     assert!(source.contains("MAX_RESERVOIR_CANDIDATES"));
     assert!(source.contains("add_candidate_count"));
     assert!(source.contains("valid_weight(reservoir.weight_sum)"));
     assert!(source.contains("finite_vector(candidate_estimate)"));
     assert!(source.contains("reservoir.flags = constant_data.history_epoch"));
-    assert!(source.contains("finite_scalar(distance_sq)"));
+    assert!(lighting.contains("finite_scalar(distance_sq)"));
 }
 
 #[test]
-fn shade_clears_indirect_accumulator_and_rejects_nonfinite_inputs() {
+fn shade_uses_lazy_indirect_reset_and_rejects_nonfinite_inputs() {
     let shader_source = shader("compute_wavefront_shade.wgsl");
-    assert!(shader_source.contains("arrayLength(&indirect_accumulator)"));
+    let accumulation = shader("wavefront_accumulation.inc");
+    assert!(shader_source.contains("#import \"wavefront_accumulation.inc\""));
+    assert!(accumulation.contains("arrayLength(&indirect_accumulator)"));
     assert!(shader_source.contains("finite_vector(ray.throughput.xyz)"));
     assert!(shader_source.contains("sanitize_vector(sampled)"));
     assert!(shader_source.contains("let emissive = sanitize_vector"));
-    assert!(shader_source.contains("let base_color = sanitize_vector"));
+    assert!(shader_source.contains("RAY_FLAG_PRIMARY_DIFFUSE_DIRECT_ESTIMATED"));
+    assert!(shader_source.contains("ray.throughput.xyz * emissive"));
+    assert!(!shader_source.contains("base_color * 0.05"));
     assert!(shader_source.contains("explicitly two-sided"));
     assert!(!shader_source.contains("vec3<f32>(0.0, 1.0, 0.0)), 0.0"));
     let pass = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/passes/compute_wavefront_shade.rs"),
     )
     .unwrap();
-    assert!(pass.contains("fn reset(&mut self, render_context: &RenderContext)"));
-    assert!(pass.contains("accumulator.fill(AccumulationRecord::default())"));
-    assert!(pass.contains("render_context.update_buffer(&mut *accumulator)"));
+    assert!(!pass.contains("render_context.update_buffer(&mut *accumulator)"));
 }
 
 #[test]
-fn temporal_epoch_and_full_resolution_denoiser_contracts_are_explicit() {
+fn per_frame_indirect_scratch_uses_monotonic_serial_when_pathtrace_freezes_frame_index() {
+    let accumulation = shader("wavefront_accumulation.inc");
+    let primary = shader("compute_wavefront_primary.wgsl");
+    let composite = shader("compute_wavefront_composite.wgsl");
+    assert!(accumulation.contains("constant_data.frame_serial"));
+    assert!(!accumulation.contains("constant_data.frame_index"));
+    assert!(primary.contains("constant_data.frame_serial,"));
+    assert!(
+        !primary.contains("constant_data.frame_index,\n            constant_data.history_epoch")
+    );
+    assert!(composite.contains("indirect_record.history_length == constant_data.frame_serial"));
+}
+
+#[test]
+fn nee_emitter_coverage_tracks_selected_continuous_lobe_at_all_depths() {
+    let next = shader("compute_wavefront_next_bounce.wgsl");
+    assert!(next.contains("var nee_covers_continuation = false;"));
+    assert!(next.contains("nee_covers_continuation = nee_valid && !bsdf_sample.is_delta"));
+    assert!(next.contains("bsdf_sample.lobe == WAVEFRONT_BSDF_LOBE_DIFFUSE"));
+    assert!(next.contains("bsdf_sample.lobe == WAVEFRONT_BSDF_LOBE_SPECULAR"));
+    assert!(next.contains(
+        "if (nee_covers_continuation) { ray_flags |= RAY_FLAG_SECONDARY_NEE_ESTIMATED; }"
+    ));
+
+    let shade = shader("compute_wavefront_shade.wgsl");
+    assert!(shade.contains("ray.bounce >= 2u"));
+    assert!(shade.contains("&& represented_emitter;"));
+    assert!(shade.contains("if (covered_primary_emitter || covered_secondary_emitter) { return; }"));
+}
+
+#[test]
+fn indirect_accumulator_uses_frame_and_history_epoch_for_lazy_reset() {
+    let shade = shader("compute_wavefront_shade.wgsl");
+    let accumulation = shader("wavefront_accumulation.inc");
+    assert!(shade.contains("add_indirect(ray.pixel_index"));
+    assert!(accumulation.contains("accumulator.history_length != constant_data.frame_serial"));
+    assert!(accumulation.contains("accumulator.flags != constant_data.history_epoch"));
+    assert!(accumulation.contains("indirect_accumulator[pixel_index] = accumulator"));
+
+    let composite = shader("compute_wavefront_composite.wgsl");
+    assert!(composite.contains("indirect_record.history_length == constant_data.frame_serial"));
+    assert!(composite.contains("indirect_record.flags == constant_data.history_epoch"));
+
+    let shade_pass = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/passes/compute_wavefront_shade.rs"),
+    )
+    .unwrap();
+    assert!(!shade_pass.contains("render_context.update_buffer(&mut *accumulator)"));
+}
+
+#[test]
+fn temporal_epoch_and_render_resolution_denoiser_contracts_are_explicit() {
     let common = shader("common.inc");
     let composite = shader("compute_wavefront_composite.wgsl");
     let direct = shader("compute_wavefront_direct_candidates.wgsl");
     assert!(common.contains("history_epoch: u32"));
-    assert!(composite.contains("final_accumulator[pixel].flags == constant_data.history_epoch"));
-    assert!(composite.contains("select(1u"));
+    assert!(composite.contains("indirect_record.flags == constant_data.history_epoch"));
+    assert!(composite.contains("sampled_this_frame"));
     assert!(composite.contains("abs(value) < vec3<f32>(65504.0)"));
     assert!(direct.contains("reservoir.flags = constant_data.history_epoch"));
     for name in [
@@ -912,9 +1220,9 @@ fn temporal_epoch_and_full_resolution_denoiser_contracts_are_explicit() {
         "compute_wavefront_denoise_bilateral.wgsl",
     ] {
         let source = shader(name);
-        assert!(source.contains("u32(constant_data.screen_width)"), "{name}");
+        assert!(source.contains("u32(constant_data.render_width)"), "{name}");
         assert!(
-            source.contains("u32(constant_data.screen_height)"),
+            source.contains("u32(constant_data.render_height)"),
             "{name}"
         );
         assert!(!source.contains("render_scale"), "{name}");
@@ -922,6 +1230,9 @@ fn temporal_epoch_and_full_resolution_denoiser_contracts_are_explicit() {
     let temporal = shader("compute_wavefront_denoise_temporal.wgsl");
     assert!(temporal.contains("history_accumulator"));
     assert!(temporal.contains("previous.flags == constant_data.history_epoch"));
+    assert!(temporal.contains("current.radiance_and_weight.w"));
+    assert!(temporal.contains("target_spp_from_settings"));
+    assert!(temporal.contains("history_count < target_spp"));
     assert!(temporal.contains("first_and_second_moment"));
     assert!(temporal.contains("previous_variance"));
 }
@@ -974,11 +1285,13 @@ fn light_reactivation_rebinds_reused_gpu_index_and_invalidates_removal() {
     let global_buffers = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../render/src/common/global_buffers.rs"),
     )
-    .unwrap();
+    .unwrap()
+    .replace("\r\n", "\n");
     let light = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../render/src/resources/light.rs"),
     )
-    .unwrap();
+    .unwrap()
+    .replace("\r\n", "\n");
     assert!(global_buffers.contains("get_first_with_index_mut(light_id)"));
     assert!(global_buffers.contains("(inserted.start as u32, true)"));
     assert!(global_buffers.contains("index\n    }"));

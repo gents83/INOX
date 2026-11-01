@@ -9,8 +9,8 @@ use inox_resources::{DataTypeResource, Resource};
 use inox_uid::generate_random_uid;
 
 use crate::{
-    wavefront_auxiliary_bindings, AccumulationRecord, AoRecord, WAVEFRONT_DIRECT_ACCUMULATOR_ID,
-    WAVEFRONT_FINAL_ACCUMULATOR_ID, WAVEFRONT_INDIRECT_ACCUMULATOR_ID,
+    AccumulationRecord, WAVEFRONT_DIRECT_ACCUMULATOR_ID, WAVEFRONT_FINAL_ACCUMULATOR_ID,
+    WAVEFRONT_INDIRECT_ACCUMULATOR_ID,
 };
 
 pub const COMPUTE_WAVEFRONT_COMPOSITE_PIPELINE: &str =
@@ -24,7 +24,6 @@ pub struct ComputeWavefrontCompositePass {
     final_accumulator: GPUVector<AccumulationRecord>,
     direct_accumulator: GPUVector<AccumulationRecord>,
     indirect_accumulator: GPUVector<AccumulationRecord>,
-    ao_state: GPUVector<AoRecord>,
     dimensions: (u32, u32),
 }
 
@@ -70,15 +69,12 @@ impl Pass for ComputeWavefrontCompositePass {
             indirect_accumulator: render_context
                 .global_buffers()
                 .vector_with_id(WAVEFRONT_INDIRECT_ACCUMULATOR_ID),
-            ao_state: render_context
-                .global_buffers()
-                .vector_with_id(wavefront_auxiliary_bindings().ao_state),
             dimensions: (0, 0),
         }
     }
 
     fn init(&mut self, render_context: &RenderContext) {
-        if !self.is_active(render_context) || self.ao_state.read().unwrap().is_empty() {
+        if !self.is_active(render_context) {
             return;
         }
         self.binding_data.add_buffer(
@@ -115,22 +111,11 @@ impl Pass for ComputeWavefrontCompositePass {
             },
         );
         self.binding_data.add_buffer(
-            &mut *self.ao_state.write().unwrap(),
-            Some("AO State"),
-            BindingInfo {
-                group_index: 0,
-                binding_index: 3,
-                stage: ShaderStage::Compute,
-                flags: BindingFlags::Storage | BindingFlags::Read,
-                ..Default::default()
-            },
-        );
-        self.binding_data.add_buffer(
             &mut *self.indirect_accumulator.write().unwrap(),
             Some("Indirect Accumulator"),
             BindingInfo {
                 group_index: 0,
-                binding_index: 4,
+                binding_index: 3,
                 stage: ShaderStage::Compute,
                 flags: BindingFlags::Storage | BindingFlags::Read,
                 ..Default::default()

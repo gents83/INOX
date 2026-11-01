@@ -77,8 +77,8 @@ impl BufferRef {
         self.offset = 0;
         if size > self.size || !self.usage.contains(usage) {
             let label = format!("{buffer_name} Buffer");
-            self.name = label;
             self.release();
+            self.name = label;
             self.usage |= usage;
             let data_buffer = render_context
                 .webgpu

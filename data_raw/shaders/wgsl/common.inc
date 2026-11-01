@@ -3,8 +3,8 @@ const DEFAULT_HEIGHT: u32 = 1080u;
 const SIZE_OF_DATA_BUFFER_ELEMENT: u32 = 4u;
 const PACKED_BUFFER_MAGIC: u32 = 0x584F4E49u;
 const PACKED_BUFFER_VERSION: u32 = 1u;
-const PACKED_SCENE_HEADER_WORDS: u32 = 48u;
-const WAVEFRONT_RECORD_VERSION: u32 = 1u;
+const PACKED_SCENE_HEADER_WORDS: u32 = 52u;
+const WAVEFRONT_RECORD_VERSION: u32 = 2u;
 const MAX_LOD_LEVELS: u32 = 8u;
 const MAX_NUM_LIGHTS: u32 = 512u;
 const MAX_NUM_TEXTURES: u32 = 2048u;
@@ -33,6 +33,7 @@ const CONSTANT_DATA_FLAGS_DISPLAY_UV_0: u32 = 1u << 12u;
 const CONSTANT_DATA_FLAGS_DISPLAY_UV_1: u32 = 1u << 13u;
 const CONSTANT_DATA_FLAGS_DISPLAY_UV_2: u32 = 1u << 14u;
 const CONSTANT_DATA_FLAGS_DISPLAY_UV_3: u32 = 1u << 15u;
+const CONSTANT_DATA_FLAGS_WAVEFRONT_DIAGNOSTICS: u32 = 1u << 16u;
 
 const MAX_TEXTURE_ATLAS_COUNT: u32 = 8u;
 const MAX_TEXTURE_COORDS_SET: u32 = 4u;
@@ -115,6 +116,8 @@ struct ConstantData {
     inverse_view_proj: mat4x4<f32>,
     screen_width: f32,
     screen_height: f32,
+    render_width: f32,
+    render_height: f32,
     frame_index: u32,
     flags: u32,
     debug_uv_coords: vec2<f32>,
@@ -130,13 +133,24 @@ struct ConstantData {
     camera_fov: f32,
     denoiser_mode: u32,
     upscaler_mode: u32,
-    render_scale: f32,
     max_transparency_layers: u32,
     max_path_depth: u32,
     min_roulette_depth: u32,
     environment_texture_index: u32,
     history_epoch: u32,
+    frame_serial: u32,
+    sampling_settings: u32,
+    max_rays_per_frame: u32,
+    presentation_rect: vec4<u32>,
 };
+
+fn target_spp_from_settings(settings: u32) -> u32 {
+    return clamp(settings & 0x0000ffffu, 1u, 256u);
+}
+
+fn secondary_nee_samples_from_settings(settings: u32) -> u32 {
+    return clamp(settings >> 16u, 1u, 4u);
+}
 
 struct Instance {
     @location(1) transform_id: u32,
